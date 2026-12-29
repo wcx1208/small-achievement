@@ -20,19 +20,20 @@ export function MoodTrend({ moodLogs, today }: { moodLogs: MoodLog[]; today: str
   const option = useMemo<EChartsCoreOption>(() => {
     const days = lastNDays(30, today)
     const scores = scoreByDay(moodLogs, days)
-    const labelColor = isDark ? '#cbd5e1' : '#64748b'
-    const axisLineColor = isDark ? '#475569' : '#FED7AA'
-    const splitLineColor = isDark ? 'rgba(51, 65, 85, 0.55)' : '#FFF1E2'
+    const labelColor = isDark ? '#98989F' : '#6E6E73'
+    const axisLineColor = isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(60, 60, 67, 0.14)'
+    const splitLineColor = isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(60, 60, 67, 0.08)'
+    const lineColor = isDark ? '#FF8A4C' : '#FF6B2C'
 
     return {
       tooltip: {
         trigger: 'axis',
-        backgroundColor: isDark ? 'rgba(15, 23, 42, 0.95)' : 'rgba(255, 255, 255, 0.96)',
-        borderColor: isDark ? '#334155' : '#fed7aa',
-        textStyle: { color: isDark ? '#f1f5f9' : '#1e293b', fontSize: 12 },
+        backgroundColor: isDark ? 'rgba(24, 26, 34, 0.96)' : 'rgba(255, 255, 255, 0.97)',
+        borderColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(15,23,42,0.08)',
+        textStyle: { color: isDark ? '#F5F5F7' : '#1C1C1E', fontSize: 12 },
         valueFormatter: (v: number) => (v == null ? '未记录' : `${v} 分`),
       },
-      grid: { left: 36, right: 12, top: 16, bottom: 26 },
+      grid: { left: 34, right: 12, top: 14, bottom: 26 },
       xAxis: {
         type: 'category',
         data: days,
@@ -57,11 +58,11 @@ export function MoodTrend({ moodLogs, today }: { moodLogs: MoodLog[]; today: str
           data: scores,
           symbol: 'circle',
           symbolSize: 7,
-          lineStyle: { color: '#F97316', width: 3 },
+          lineStyle: { color: lineColor, width: 2.8 },
           itemStyle: {
-            color: '#F97316',
-            borderColor: isDark ? '#0f172a' : '#fff',
-            borderWidth: 1.5,
+            color: lineColor,
+            borderColor: isDark ? '#16181F' : '#fff',
+            borderWidth: 2,
           },
           areaStyle: {
             color: {
@@ -71,8 +72,8 @@ export function MoodTrend({ moodLogs, today }: { moodLogs: MoodLog[]; today: str
               x2: 0,
               y2: 1,
               colorStops: [
-                { offset: 0, color: isDark ? 'rgba(249,115,22,0.32)' : 'rgba(249,115,22,0.22)' },
-                { offset: 1, color: 'rgba(249,115,22,0)' },
+                { offset: 0, color: isDark ? 'rgba(255,138,76,0.28)' : 'rgba(255,107,44,0.20)' },
+                { offset: 1, color: 'rgba(255,107,44,0)' },
               ],
             },
           },

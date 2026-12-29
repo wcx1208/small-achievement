@@ -11,6 +11,10 @@ import android.widget.RemoteViews;
 
 import org.json.JSONObject;
 
+import java.text.SimpleDateFormat;
+import java.util.Calendar;
+import java.util.Locale;
+
 /**
  * 桌面小组件：展示连胜天数与今日完成度。
  * 数据来源：Capacitor 官方 @capacitor/preferences 插件把 WebView 里的摘要
@@ -40,13 +44,20 @@ public class WidgetProvider extends AppWidgetProvider {
             }
         }
 
-        String today = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
-                .format(new java.util.Date());
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        Calendar cal = Calendar.getInstance();
+        String today = fmt.format(cal.getTime());
+        cal.add(Calendar.DAY_OF_MONTH, -1);
+        String yesterday = fmt.format(cal.getTime());
+
         boolean stale = !today.equals(date);
+        // 若上次同步日期早于昨天（间隔 ≥ 2 天），连胜已中断，避免展示过期的旧连胜天数
+        boolean streakAlive = today.equals(date) || yesterday.equals(date);
+        int displayStreak = streakAlive ? Math.max(0, streak) : 0;
 
         for (int id : appWidgetIds) {
             RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_xiaochengjiu);
-            views.setTextViewText(R.id.widget_streak, "🔥 " + streak + " 天连胜");
+            views.setTextViewText(R.id.widget_streak, "🔥 " + displayStreak + " 天连胜");
             if (stale) {
                 views.setTextViewText(R.id.widget_progress, "打开看看今天 ✨");
                 views.setProgressBar(R.id.widget_bar, 100, 0, false);

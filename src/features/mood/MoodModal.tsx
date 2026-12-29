@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Modal } from '../../components/Modal'
+import { CalendarIcon, PlusIcon } from '../../components/Icons'
 import { DEFAULT_TAGS, MOOD_OPTIONS } from '../../data/presets'
 import { todayStr } from '../../lib/date'
 import { useData } from '../../store/DataContext'
@@ -7,49 +8,67 @@ import type { MoodInput } from '../../store/DataContext'
 
 interface MoodModalProps {
   open: boolean
-  /** checkin：完成打卡后的轻量引导；diary：主动写日记（带日期与标签） */
+  /** checkin：完成打卡后的轻量引导；diary：主动记录心情（带日期与标签） */
   mode: 'checkin' | 'diary'
+  /** 显式传入默认日期（避免从手账打开时泄漏今日页的回溯日期，修复 P1 #10） */
+  defaultDate?: string
   taskTitle?: string
   initialIdx?: number | null
   onClose: () => void
   onSubmit?: (input: Omit<MoodInput, 'relatedTaskId'>) => Promise<boolean | void> | boolean | void
-  /** 打卡模式下点「跳过」的回调（区别于右上角关闭） */
   onSkip?: () => void
 }
 
-/** 心情记录弹窗：5 档 emoji + 一句话感受；日记模式额外支持日期补记与标签 */
-export function MoodModal({ open, mode, taskTitle, initialIdx = null, onClose, onSubmit, onSkip }: MoodModalProps) {
+/**
+ * 心情记录弹窗（修复 P1 #10）：
+ * 1. 新添加的自定义标签立刻展示在标签列表中可点按切换，不再隐身
+ * 2. 使用显式 defaultDate（缺省 today），不跨页泄漏 Today 的历史回溯日期
+ * 3. 仅在 open 从 false -> true 时初始化表单，跨零点绝不清空正在输入的草稿
+ */
+export function MoodModal({
+  open,
+  mode,
+  defaultDate,
+  taskTitle,
+  initialIdx = null,
+  onClose,
+  onSubmit,
+  onSkip,
+}: MoodModalProps) {
   const ctx = useData()
-  const selectedDate = ctx?.selectedDate ?? ''
   const [idx, setIdx] = useState<number | null>(initialIdx)
   const [text, setText] = useState('')
   const [tags, setTags] = useState<string[]>([])
   const [custom, setCustom] = useState('')
-  const [date, setDate] = useState(selectedDate || todayStr())
+  const [date, setDate] = useState(defaultDate || todayStr())
   const [saving, setSaving] = useState(false)
+  const wasOpenRef = useRef(false)
 
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setIdx(initialIdx ?? null)
       setText('')
       setTags([])
       setCustom('')
-      setDate(selectedDate || todayStr())
+      setDate(defaultDate || todayStr())
       setSaving(false)
     }
-  }, [open, initialIdx, selectedDate])
+    wasOpenRef.current = open
+  }, [open, initialIdx, defaultDate])
 
   if (!ctx) return null
   const { data } = ctx
 
   const toggleTag = (t: string) => setTags((ts) => (ts.includes(t) ? ts.filter((x) => x !== t) : [...ts, t]))
   const addCustom = () => {
-    const t = custom.trim()
+    const t = custom.trim().slice(0, 10)
     if (t && !tags.includes(t)) setTags((ts) => [...ts, t])
     setCustom('')
   }
 
-  const allTags = [...DEFAULT_TAGS, ...data.settings.customTags.filter((t) => !DEFAULT_TAGS.includes(t))]
+  // 修复 P1 #10：将当前已添加但尚未提交的自定义标签并入展示列表，立即可见且可取消勾选
+  const allTags = Array.from(new Set([...DEFAULT_TAGS, ...data.settings.customTags, ...tags]))
+  const selectedMood = idx !== null ? MOOD_OPTIONS[idx] : null
 
   const save = async () => {
     if (idx === null || saving) return
@@ -65,42 +84,51 @@ export function MoodModal({ open, mode, taskTitle, initialIdx = null, onClose, o
   return (
     <Modal open={open} onClose={onClose} closeOnBackdrop={false}>
       <div className="text-center">
-        <h3 className="text-[18px] font-bold text-slate-800">
-          {mode === 'checkin' ? '完成啦！🎉' : '记录此刻心情 ✏️'}
+        <h3 className="text-[18px] font-bold text-[var(--text-primary)]">
+          {mode === 'checkin' ? '完成啦，此刻感觉如何？' : '记录此刻心情'}
         </h3>
-        <p className="mt-1 text-xs text-slate-500">
+        <p className="mt-1 text-xs text-[var(--text-muted)]">
           {mode === 'checkin'
-            ? `「${taskTitle}」已打卡，顺手记一下此刻的心情吧（可跳过）`
-            : '此刻或过去某一天的感受，都值得被温柔记下'}
+            ? `「${taskTitle}」已打卡，顺手记一下感受吧（可跳过）`
+            : '接纳当下的每一种情绪，好坏都值得被温柔看见'}
         </p>
       </div>
 
-      {/* 心情 5 档（热区 ≥48×48px） */}
-      <div className="mt-4 flex items-center justify-between px-1">
-        {MOOD_OPTIONS.map((m, i) => (
-          <button
-            key={m.emoji}
-            type="button"
-            onClick={() => setIdx(i)}
-            aria-label={m.label}
-            className={`grid h-12 w-12 place-items-center rounded-full text-3xl transition-all duration-150 ${
-              idx === i
-                ? 'scale-110 bg-orange-100 ring-2 ring-orange-400 dark:bg-slate-800'
-                : 'opacity-75 hover:opacity-100'
-            }`}
-          >
-            {m.emoji}
-          </button>
-        ))}
+      {/* 心情 5 档（带柔和色晕反馈） */}
+      <div
+        className="mt-4 flex items-center justify-between rounded-2xl px-2 py-2.5 transition-colors duration-200"
+        style={{
+          backgroundColor: selectedMood ? `${selectedMood.tint}14` : 'var(--surface-control)',
+        }}
+      >
+        {MOOD_OPTIONS.map((m, i) => {
+          const active = idx === i
+          return (
+            <button
+              key={m.emoji}
+              type="button"
+              onClick={() => setIdx(i)}
+              aria-label={m.label}
+              aria-pressed={active}
+              className={`flex h-14 w-14 flex-col items-center justify-center rounded-2xl transition-all duration-150 ${
+                active
+                  ? 'scale-105 bg-white shadow-sm ring-2 dark:bg-[#2a2d3a]'
+                  : 'opacity-70 hover:opacity-100'
+              }`}
+              style={active ? { ['--tw-ring-color' as string]: m.tint } : undefined}
+            >
+              <span className="text-2xl leading-none">{m.emoji}</span>
+              <span className="mt-1 text-[10px] font-medium text-[var(--text-secondary)]">{m.label}</span>
+            </button>
+          )
+        })}
       </div>
-      <p className="mt-1 h-4 text-center text-xs font-medium text-orange-500">
-        {idx !== null ? MOOD_OPTIONS[idx].label : ''}
-      </p>
 
       {mode === 'diary' && (
         <>
-          <label className="mt-2 flex items-center gap-2 text-xs text-slate-500">
-            📅 日期
+          <label className="mt-3 flex items-center gap-2 text-xs text-[var(--text-muted)]">
+            <CalendarIcon size={15} />
+            <span>日期</span>
             <input
               type="date"
               value={date}
@@ -110,36 +138,44 @@ export function MoodModal({ open, mode, taskTitle, initialIdx = null, onClose, o
             />
           </label>
           <div className="mt-3 flex flex-wrap gap-1.5">
-            {allTags.map((t) => (
-              <button
-                key={t}
-                type="button"
-                onClick={() => toggleTag(t)}
-                className={`min-h-[38px] rounded-xl px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${
-                  tags.includes(t)
-                    ? 'bg-orange-500 text-white'
-                    : 'bg-orange-100/70 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                }`}
-              >
-                {t}
-              </button>
-            ))}
+            {allTags.map((t) => {
+              const active = tags.includes(t)
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => toggleTag(t)}
+                  className={`min-h-[34px] rounded-full px-3 py-1 text-xs font-medium transition-colors duration-150 ${
+                    active ? 'bg-[var(--accent-primary)] text-white' : 'ios-control'
+                  }`}
+                >
+                  {t}
+                </button>
+              )
+            })}
           </div>
           <div className="mt-2.5 flex gap-2">
             <input
               value={custom}
               onChange={(e) => setCustom(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && addCustom()}
-              placeholder="自定义心情标签…"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  addCustom()
+                }
+              }}
+              placeholder="自定义情绪标签…"
               maxLength={10}
               className="input flex-1 py-2 text-[14px]"
             />
             <button
               type="button"
               onClick={addCustom}
-              className="min-h-[44px] shrink-0 rounded-2xl bg-orange-100 px-4 text-xs font-semibold text-orange-600 dark:bg-slate-800 dark:text-orange-400"
+              disabled={!custom.trim()}
+              className="btn-secondary shrink-0 px-3.5 text-xs disabled:opacity-40"
             >
-              添加标签
+              <PlusIcon size={14} />
+              <span>添加标签</span>
             </button>
           </div>
         </>
@@ -154,21 +190,13 @@ export function MoodModal({ open, mode, taskTitle, initialIdx = null, onClose, o
         className="input mt-3 w-full resize-none"
       />
 
-      <div className="mt-4 flex gap-2">
+      <div className="mt-4 flex gap-2.5">
         {mode === 'checkin' ? (
-          <button
-            type="button"
-            onClick={onSkip}
-            className="min-h-[44px] shrink-0 rounded-2xl bg-slate-100 px-5 py-3 text-[15px] text-slate-600 dark:bg-slate-800 dark:text-slate-200"
-          >
+          <button type="button" onClick={onSkip} className="btn-secondary shrink-0 px-5">
             跳过
           </button>
         ) : (
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-[44px] shrink-0 rounded-2xl bg-slate-100 px-5 py-3 text-[15px] text-slate-600 dark:bg-slate-800 dark:text-slate-200"
-          >
+          <button type="button" onClick={onClose} className="btn-secondary shrink-0 px-5">
             取消
           </button>
         )}
@@ -176,9 +204,9 @@ export function MoodModal({ open, mode, taskTitle, initialIdx = null, onClose, o
           type="button"
           onClick={() => void save()}
           disabled={idx === null || saving}
-          className="btn-primary min-h-[44px] flex-1 disabled:opacity-40"
+          className="btn-primary flex-1 disabled:opacity-40"
         >
-          {saving ? '保存中…' : `保存${idx !== null && text.trim() ? ' ✨' : ''}`}
+          {saving ? '保存中…' : '保存心情'}
         </button>
       </div>
     </Modal>

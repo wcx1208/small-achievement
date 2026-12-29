@@ -7,27 +7,33 @@ import { BottomNav } from './components/BottomNav'
 import type { TabId } from './components/BottomNav'
 import { TodayPage } from './pages/TodayPage'
 import { JournalPage } from './pages/JournalPage'
+import type { JournalSubTab } from './pages/JournalPage'
 import { StatsPage } from './pages/StatsPage'
 import { MePage } from './pages/MePage'
-import { DiaryPage } from './features/diary/DiaryPage'
-import { NotesPage } from './features/notes/NotesPage'
 import { QuoteToast } from './features/rewards/QuoteToast'
 import { BadgeModal } from './features/rewards/BadgeModal'
 import { pickQuote } from './data/quotes'
 import { WALLPAPERS, findPreset } from './data/presets'
 import type { ThemeMode, Wallpaper } from './data/types'
+import {
+  BarChartIcon,
+  BookOpenIcon,
+  ContrastIcon,
+  MoonIcon,
+  PauseIcon,
+  SparklesIcon,
+  SunIcon,
+  TimerIcon,
+  UserCircleIcon,
+} from './components/Icons'
 
-/**
- * 壁纸映射为背景样式：预设渐变（自适应浅色 css / 深色 darkCss）与自定义图片。
- * 同一套壁纸在四个页面的渐变方向略有差异，让毛玻璃卡片在不同页面折射出层次感。
- */
-const PAGE_ANGLE: Record<TabId, number> = { today: 0, journal: 20, stats: 40, me: -35 }
+const PAGE_ANGLE: Record<TabId, number> = { today: 0, journal: 18, stats: 36, me: -28 }
 
 const THEME_CYCLE: ThemeMode[] = ['auto', 'light', 'dark']
-const THEME_META: Record<ThemeMode, { icon: string; short: string; label: string }> = {
-  auto: { icon: '🌓', short: '自动', label: '跟随系统' },
-  light: { icon: '☀️', short: '浅色', label: '浅色模式' },
-  dark: { icon: '🌙', short: '深色', label: '深色模式' },
+const THEME_LABEL: Record<ThemeMode, string> = {
+  auto: '跟随系统',
+  light: '浅色模式',
+  dark: '深色模式',
 }
 
 function wallpaperStyle(wp: Wallpaper, tab: TabId, isDark: boolean): CSSProperties {
@@ -44,37 +50,27 @@ function wallpaperStyle(wp: Wallpaper, tab: TabId, isDark: boolean): CSSProperti
   return { backgroundImage: angled }
 }
 
-/** 启动加载骨架屏（替代空白或单调文字，贴合今日页毛玻璃卡片结构） */
+/** iOS 质感启动骨架屏 */
 function AppSkeleton() {
   return (
     <div
       aria-busy="true"
       aria-label="小成就正在加载"
-      className="min-h-dvh bg-gradient-to-b from-orange-50 to-amber-100/70 px-4 pt-5 pb-28 dark:from-slate-950 dark:to-slate-900"
+      className="min-h-dvh bg-[#F5F5F7] px-4 pt-5 pb-28 dark:bg-[#0A0B0F]"
     >
       <div className="mx-auto max-w-md space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex items-end justify-between">
           <div className="space-y-2">
-            <div className="h-3.5 w-28 animate-pulse rounded-full bg-orange-200/60 dark:bg-slate-800" />
-            <div className="h-6 w-36 animate-pulse rounded-full bg-orange-200/80 dark:bg-slate-800" />
+            <div className="h-3 w-24 animate-pulse rounded-full bg-black/8 dark:bg-white/10" />
+            <div className="h-7 w-28 animate-pulse rounded-full bg-black/12 dark:bg-white/14" />
           </div>
-          <div className="h-9 w-28 animate-pulse rounded-2xl bg-white/80 dark:bg-slate-800" />
+          <div className="h-9 w-24 animate-pulse rounded-full bg-black/8 dark:bg-white/10" />
         </div>
-        <div className="card">
-          <div className="flex items-center gap-4">
-            <div className="h-24 w-24 shrink-0 animate-pulse rounded-full bg-orange-100 dark:bg-slate-800" />
-            <div className="flex-1 space-y-2.5">
-              <div className="h-6 w-28 animate-pulse rounded-full bg-orange-200/70 dark:bg-slate-800" />
-              <div className="h-4 w-full animate-pulse rounded-full bg-slate-100 dark:bg-slate-800" />
-              <div className="h-4 w-3/4 animate-pulse rounded-full bg-slate-100 dark:bg-slate-800" />
-            </div>
-          </div>
-        </div>
+        <div className="card h-44 animate-pulse" />
         <div className="card space-y-3">
-          <div className="h-5 w-32 animate-pulse rounded-full bg-orange-100 dark:bg-slate-800" />
-          <div className="h-12 w-full animate-pulse rounded-2xl bg-slate-100/90 dark:bg-slate-800" />
-          <div className="h-12 w-full animate-pulse rounded-2xl bg-slate-100/90 dark:bg-slate-800" />
-          <div className="h-12 w-full animate-pulse rounded-2xl bg-slate-100/90 dark:bg-slate-800" />
+          <div className="h-5 w-28 animate-pulse rounded-full bg-black/8 dark:bg-white/10" />
+          <div className="h-14 w-full animate-pulse rounded-2xl bg-black/6 dark:bg-white/8" />
+          <div className="h-14 w-full animate-pulse rounded-2xl bg-black/6 dark:bg-white/8" />
         </div>
       </div>
     </div>
@@ -84,8 +80,7 @@ function AppSkeleton() {
 function Shell() {
   const ctx = useData()
   const [tab, setTab] = useState<TabId>('today')
-  /** 全屏覆盖层页面：日记 / 便签 */
-  const [overlay, setOverlay] = useState<'diary' | 'notes' | null>(null)
+  const [journalSubTab, setJournalSubTab] = useState<JournalSubTab>('diary')
   const [quote, setQuote] = useState<{ text: string; key: number } | null>(null)
   const [resolvedDark, setResolvedDark] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : false,
@@ -94,10 +89,10 @@ function Shell() {
   const lastQuote = useRef<string | undefined>(undefined)
 
   const { focus: globalFocus, openModal } = useFocus()
-
   const themeSetting: ThemeMode = ctx?.data.settings.theme ?? 'auto'
+  const wp: Wallpaper = ctx?.data.settings.wallpaper ?? { type: 'preset', value: 'sunrise' }
 
-  // 深浅色 / 跟随系统三态主题引擎：同步 HTML class、dataset 与 PWA 状态栏颜色
+  // 三态主题引擎：同步 html.dark、theme-color 与暗底壁纸对比度标记（修复 P0 #3）
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     const apply = () => {
@@ -109,13 +104,27 @@ function Shell() {
       root.dataset.themeMode = themeSetting
       const metaTheme = document.querySelector('meta[name="theme-color"]')
       if (metaTheme) {
-        metaTheme.setAttribute('content', dark ? '#0B1120' : '#FFF3E4')
+        metaTheme.setAttribute('content', dark ? '#0A0B0F' : '#F5F5F7')
       }
     }
     apply()
     mq.addEventListener('change', apply)
     return () => mq.removeEventListener('change', apply)
   }, [themeSetting])
+
+  // 同步深色壁纸头部对比度标记 + 实时照片不透明度 CSS 变量（修复 P0 #3 & P2 #20）
+  useEffect(() => {
+    const root = document.documentElement
+    const preset = wp.type === 'preset' ? findPreset(wp.value) : undefined
+    const darkBackdrop = resolvedDark || Boolean(preset?.isDarkWallpaper)
+    root.dataset.darkBackdrop = darkBackdrop ? 'true' : 'false'
+    root.dataset.photoWallpaper = wp.type === 'image' ? 'true' : 'false'
+    root.style.setProperty('--wallpaper-opacity', String(wp.type === 'image' ? (wp.opacity ?? 1) : 1))
+  }, [wp, resolvedDark])
+
+  useEffect(() => {
+    window.scrollTo(0, 0)
+  }, [tab])
 
   useEffect(() => {
     const onRootBack = (event: Event) => {
@@ -127,13 +136,12 @@ function Shell() {
     return () => window.removeEventListener('xcj:root-back', onRootBack)
   }, [tab])
 
-  // 卡片通透度：写进 CSS 变量，所有 .card 的背景透明度实时跟随（1 = 不透明，按需开关毛玻璃）
+  // 卡片不透明度实时同步到 CSS 变量
   const cardAlphaSetting = ctx?.data.settings.cardAlpha ?? 1
   useEffect(() => {
     const root = document.documentElement
     root.style.setProperty('--card-alpha', String(cardAlphaSetting))
-    // 能量大卡用温和曲线：最低也有 0.72，保证上面白字仍然清晰
-    root.style.setProperty('--hero-alpha', String(0.6 + 0.4 * cardAlphaSetting))
+    root.style.setProperty('--hero-alpha', String(0.62 + 0.38 * cardAlphaSetting))
     root.dataset.cardTranslucent = cardAlphaSetting < 1 ? 'true' : 'false'
   }, [cardAlphaSetting])
 
@@ -141,7 +149,7 @@ function Shell() {
     return <AppSkeleton />
   }
 
-  const { data, badgeQueue, ackBadge, notice, updateSettings, notify } = ctx
+  const { data, badgeQueue, ackBadge, notice, updateSettings, setSelectedDate, notify } = ctx
 
   const cycleTheme = async () => {
     const idx = THEME_CYCLE.indexOf(themeSetting)
@@ -149,9 +157,8 @@ function Shell() {
     const ok = await updateSettings({ theme: next })
     if (ok) {
       const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-      const nextMeta = THEME_META[next]
       const suffix = next === 'auto' ? `（当前系统为${sysDark ? '深色' : '浅色'}）` : ''
-      notify(`${nextMeta.icon} 已切换外观：${nextMeta.label}${suffix}`)
+      notify(`已切换外观：${THEME_LABEL[next]}${suffix}`)
     }
   }
 
@@ -163,124 +170,120 @@ function Shell() {
     timer.current = window.setTimeout(() => setQuote(null), 4500)
   }
 
-  const wp = data.settings.wallpaper
+  /** 统一跳转手账指定子栏（消除移动端/桌面端分屏覆层割裂，保留自定义壁纸，修复 P1 #5 & #13） */
+  const openJournalSubTab = (sub: JournalSubTab) => {
+    setJournalSubTab(sub)
+    setTab('journal')
+  }
+
   const bgStyle = wallpaperStyle(wp, tab, resolvedDark)
-  const currentThemeMeta = THEME_META[themeSetting]
+  const isFocusLive = globalFocus.status === 'running' || globalFocus.status === 'paused'
+  const focusClockSec = globalFocus.mode === 'flowtime' ? globalFocus.elapsedSeconds : globalFocus.secondsLeft
+  const focusClockText = `${String(Math.floor(focusClockSec / 60)).padStart(2, '0')}:${String(focusClockSec % 60).padStart(2, '0')}`
+
+  const desktopNavItems: { id: TabId; label: string; Icon: typeof SunIcon }[] = [
+    { id: 'today', label: '今日', Icon: SunIcon },
+    { id: 'journal', label: '手账', Icon: BookOpenIcon },
+    { id: 'stats', label: '统计', Icon: BarChartIcon },
+    { id: 'me', label: '我的', Icon: UserCircleIcon },
+  ]
 
   return (
     <div className="relative min-h-dvh">
-      {/* 底层：自适应浅色/深色渐变壁纸 + 柔和弥散光晕（衬托前景渐变毛玻璃） */}
+      {/* 底层：自适应壁纸层 */}
       <div className="fixed inset-0 -z-10 transition-colors duration-300" style={bgStyle} />
-      <div
-        aria-hidden="true"
-        className="pointer-events-none fixed inset-0 -z-10 overflow-hidden"
-      >
-        <div className="absolute -top-20 -left-16 h-72 w-72 rounded-full bg-orange-300/30 blur-3xl dark:bg-orange-500/12" />
-        <div className="absolute top-1/3 -right-20 h-80 w-80 rounded-full bg-amber-200/35 blur-3xl dark:bg-sky-500/10" />
-        <div className="absolute -bottom-24 left-1/4 h-72 w-72 rounded-full bg-rose-200/25 blur-3xl dark:bg-indigo-500/12" />
-      </div>
 
+      {/* 自定义照片壁纸层（实时响应 --wallpaper-opacity，带防过曝柔化幕层） */}
       {wp.type === 'image' && (
         <>
           <div
-            className="fixed inset-0 -z-10 bg-cover bg-center transition-opacity duration-300"
-            style={{ backgroundImage: `url(${wp.value})`, opacity: wp.opacity ?? 1 }}
+            className="fixed inset-0 -z-10 bg-cover bg-center"
+            style={{
+              backgroundImage: `url(${wp.value})`,
+              opacity: 'var(--wallpaper-opacity, 1)',
+            }}
           />
-          {(wp.opacity ?? 1) >= 0.7 && <div className="wallpaper-veil fixed inset-0 -z-10" />}
+          <div className="wallpaper-veil pointer-events-none fixed inset-0 -z-10" />
         </>
       )}
 
-      {/* 桌面端三区顶部毛玻璃导航栏 */}
+      {/* 桌面端统一四栏 iOS 顶部导航（修复 P1 #5 桌面端缺失手账/情绪流入口 & P0 #1 暂停态专注指示） */}
       <header className="nav-panel sticky top-0 z-30 hidden border-b lg:block">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-8 px-6 py-3">
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-6 px-6 py-2.5">
           <button
             type="button"
-            onClick={() => {
-              setOverlay(null)
-              setTab('today')
-            }}
-            className="min-h-[44px] shrink-0 text-lg font-bold tracking-tight text-slate-800 whitespace-nowrap"
+            onClick={() => setTab('today')}
+            className="inline-flex min-h-[42px] shrink-0 items-center gap-2 text-[17px] font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap"
           >
-            🍊 小成就
+            <span className="grid h-8 w-8 place-items-center rounded-xl bg-gradient-to-br from-[#FF8A4C] to-[#EA580C] text-white shadow-xs">
+              <SparklesIcon size={16} />
+            </span>
+            <span>小成就</span>
           </button>
 
-          <nav className="flex items-center gap-7 text-sm font-medium text-slate-600">
-            <button
-              type="button"
-              onClick={() => {
-                setOverlay(null)
-                setTab('today')
-              }}
-              className={`min-h-[44px] shrink-0 whitespace-nowrap transition-colors hover:text-orange-500 ${
-                tab === 'today' && !overlay ? 'font-bold text-orange-500 underline underline-offset-8' : ''
-              }`}
-            >
-              今日打卡
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOverlay(null)
-                setTab('stats')
-              }}
-              className={`min-h-[44px] shrink-0 whitespace-nowrap transition-colors hover:text-orange-500 ${
-                tab === 'stats' && !overlay ? 'font-bold text-orange-500 underline underline-offset-8' : ''
-              }`}
-            >
-              成长统计
-            </button>
-            <button
-              type="button"
-              onClick={() => setOverlay('diary')}
-              className={`min-h-[44px] shrink-0 whitespace-nowrap transition-colors hover:text-orange-500 ${
-                overlay === 'diary' ? 'font-bold text-orange-500 underline underline-offset-8' : ''
-              }`}
-            >
-              岁月日记
-            </button>
-            <button
-              type="button"
-              onClick={() => setOverlay('notes')}
-              className={`min-h-[44px] shrink-0 whitespace-nowrap transition-colors hover:text-orange-500 ${
-                overlay === 'notes' ? 'font-bold text-orange-500 underline underline-offset-8' : ''
-              }`}
-            >
-              灵感便签
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOverlay(null)
-                setTab('me')
-              }}
-              className={`min-h-[44px] shrink-0 whitespace-nowrap transition-colors hover:text-orange-500 ${
-                tab === 'me' && !overlay ? 'font-bold text-orange-500 underline underline-offset-8' : ''
-              }`}
-            >
-              我的空间
-            </button>
+          <nav aria-label="桌面主导航" className="flex items-center gap-1 rounded-full bg-[var(--surface-control)] p-1">
+            {desktopNavItems.map(({ id, label, Icon }) => {
+              const active = tab === id
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTab(id)}
+                  aria-current={active ? 'page' : undefined}
+                  className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full px-4 py-1.5 text-sm font-medium transition ${
+                    active
+                      ? 'bg-white font-semibold text-[var(--text-primary)] shadow-xs dark:bg-[#2c2f3b]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Icon size={15} filled={active} className={active ? 'text-[var(--accent-primary)]' : ''} />
+                  <span>{label}</span>
+                </button>
+              )
+            })}
           </nav>
 
-          <div className="flex shrink-0 items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               onClick={() => void cycleTheme()}
-              aria-label={`切换主题（当前：${currentThemeMeta.label}）`}
-              title={`当前：${currentThemeMeta.label}（点击切换 浅色/深色/跟随系统）`}
-              className="glass-pill inline-flex min-h-[44px] items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-slate-700 hover:border-orange-300 active:scale-95"
+              aria-label={`切换主题（当前：${THEME_LABEL[themeSetting]}）`}
+              title={`外观：${THEME_LABEL[themeSetting]}`}
+              className="btn-secondary min-h-[38px]! rounded-full! px-3.5! py-1.5! text-xs!"
             >
-              <span>{currentThemeMeta.icon}</span>
-              <span>{currentThemeMeta.label}</span>
+              {themeSetting === 'light' ? (
+                <SunIcon size={15} />
+              ) : themeSetting === 'dark' ? (
+                <MoonIcon size={15} />
+              ) : (
+                <ContrastIcon size={15} />
+              )}
+              <span>{THEME_LABEL[themeSetting]}</span>
             </button>
 
             <button
               type="button"
               onClick={() => openModal(null)}
-              className="btn-primary relative min-h-[44px] shrink-0 rounded-xl px-4 py-2 text-xs font-semibold whitespace-nowrap"
+              className={`inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-semibold whitespace-nowrap transition active:scale-95 tabular-nums ${
+                globalFocus.status === 'paused'
+                  ? 'bg-amber-500 text-white shadow-xs'
+                  : 'btn-primary min-h-[38px]! rounded-full! px-4! py-1.5! text-xs!'
+              }`}
             >
-              🍅 {globalFocus.status === 'running' ? '专注进行中' : '开启专注'}
-              {globalFocus.status === 'running' && (
-                <span className="ml-1.5 inline-block h-2 w-2 rounded-full bg-red-200 animate-pulse" />
+              {globalFocus.status === 'paused' ? (
+                <PauseIcon size={13} />
+              ) : (
+                <TimerIcon size={14} />
+              )}
+              <span>
+                {globalFocus.status === 'running'
+                  ? `专注中 ${focusClockText}`
+                  : globalFocus.status === 'paused'
+                    ? `已暂停 ${focusClockText}`
+                    : '开启专注'}
+              </span>
+              {isFocusLive && globalFocus.status === 'running' && (
+                <span className="h-2 w-2 rounded-full bg-white animate-pulse" />
               )}
             </button>
           </div>
@@ -291,7 +294,7 @@ function Shell() {
         {ctx.storageWarning && (
           <section
             role="alert"
-            className="mb-4 rounded-3xl border border-red-200 bg-red-50/95 p-5 text-red-700 shadow-xs dark:border-red-900 dark:bg-red-950/80 dark:text-red-200"
+            className="mb-4 rounded-3xl border border-red-500/25 bg-red-500/10 p-4 text-red-700 dark:text-red-200"
           >
             <p className="text-[15px] font-semibold">数据保护提醒</p>
             <p className="mt-1 text-xs leading-relaxed">{ctx.storageWarning}</p>
@@ -299,7 +302,7 @@ function Shell() {
               {ctx.corruptRaw && (
                 <button
                   type="button"
-                  className="min-h-[44px] rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white"
+                  className="min-h-[40px] rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white"
                   onClick={() => {
                     const url = URL.createObjectURL(new Blob([ctx.corruptRaw!], { type: 'application/json' }))
                     const a = document.createElement('a')
@@ -314,7 +317,7 @@ function Shell() {
               )}
               <button
                 type="button"
-                className="min-h-[44px] rounded-xl bg-white/80 px-3.5 py-2 text-xs font-medium text-red-600 dark:bg-slate-800 dark:text-red-200"
+                className="btn-secondary min-h-[40px]! rounded-xl! px-3.5! text-xs!"
                 onClick={ctx.dismissStorageWarning}
               >
                 知道了
@@ -323,16 +326,13 @@ function Shell() {
           </section>
         )}
 
-        {/* TodayPage 保持挂载以维持后台专注计时器不中断，切换 Tab 时触发 150ms 淡入动效 */}
+        {/* TodayPage 保持挂载以维持平滑状态切换 */}
         <div className={tab === 'today' ? 'anim-tab-fade block' : 'hidden'}>
           <TodayPage
             showQuote={showQuote}
-            onOpenDiary={() => setOverlay('diary')}
-            onOpenNotes={() => setOverlay('notes')}
-            onGoJournal={() => {
-              setOverlay(null)
-              setTab('journal')
-            }}
+            onOpenDiary={() => openJournalSubTab('diary')}
+            onOpenNotes={() => openJournalSubTab('notes')}
+            onGoJournal={() => openJournalSubTab('mood')}
             onCycleTheme={() => void cycleTheme()}
             themeMode={themeSetting}
           />
@@ -340,12 +340,22 @@ function Shell() {
 
         {tab === 'journal' && (
           <div key="tab-journal" className="anim-tab-fade">
-            <JournalPage showQuote={showQuote} />
+            <JournalPage
+              showQuote={showQuote}
+              subTab={journalSubTab}
+              onSubTabChange={setJournalSubTab}
+            />
           </div>
         )}
         {tab === 'stats' && (
           <div key="tab-stats" className="anim-tab-fade">
-            <StatsPage />
+            <StatsPage
+              resolvedDark={resolvedDark}
+              onJumpToDate={(ds) => {
+                setSelectedDate(ds)
+                setTab('today')
+              }}
+            />
           </div>
         )}
         {tab === 'me' && (
@@ -356,29 +366,23 @@ function Shell() {
       </main>
 
       <BottomNav tab={tab} onChange={setTab} />
-      {overlay === 'diary' && (
-        <DiaryPage onClose={() => setOverlay(null)} bg={wallpaperStyle(wp, 'today', resolvedDark)} showQuote={showQuote} />
-      )}
-      {overlay === 'notes' && (
-        <NotesPage onClose={() => setOverlay(null)} bg={wallpaperStyle(wp, 'today', resolvedDark)} />
-      )}
 
-      {/* 轻量级操作反馈通知（毛玻璃悬浮胶囊） */}
+      {/* 全局弹窗层 */}
+      <FocusModal />
+      <QuoteToast text={quote?.text ?? null} onDismiss={() => setQuote(null)} />
+      {badgeQueue.length > 0 && <BadgeModal def={badgeQueue[0]} onClose={ackBadge} />}
+
+      {/* 全局 Toast 置于全部 Modal 之后且 z-[70]，确保在 FocusModal / BadgeModal 打开时仍清晰可见（修复 P2 #18） */}
       {notice && (
         <div
           role="status"
-          className="anim-fade-in pointer-events-none fixed inset-x-0 top-4 z-50 flex justify-center px-4"
+          className="anim-fade-in pointer-events-none fixed inset-x-0 top-4 z-[70] flex justify-center px-4"
         >
-          <div className="rounded-2xl border border-white/20 bg-slate-900/88 px-4 py-2.5 text-xs font-medium text-white shadow-lg backdrop-blur-md dark:border-slate-700/80 dark:bg-slate-800/92">
+          <div className="rounded-full border border-white/15 bg-[#1c1c1e]/92 px-4 py-2 text-xs font-medium text-white shadow-xl backdrop-blur-md">
             {notice}
           </div>
         </div>
       )}
-
-      {/* 全局番茄专注弹窗：状态在 FocusProvider 中，任何 Tab 触发都在这里渲染 */}
-      <FocusModal />
-      <QuoteToast text={quote?.text ?? null} onDismiss={() => setQuote(null)} />
-      {badgeQueue.length > 0 && <BadgeModal def={badgeQueue[0]} onClose={ackBadge} />}
     </div>
   )
 }
@@ -387,7 +391,7 @@ export default function App() {
   return (
     <DataProvider>
       <FocusProvider>
-      <Shell />
+        <Shell />
       </FocusProvider>
     </DataProvider>
   )

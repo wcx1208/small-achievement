@@ -124,3 +124,79 @@ test('sanitizePersistedFocus validates running, paused, recovered, stale, and co
     'invalid',
   )
 })
+
+test('sanitizePersistedFocus supports flowtime running, paused, stale, and invalid payloads', () => {
+  const now = 1_700_000_000_000
+
+  // Running flowtime
+  const flowRun = sanitizePersistedFocus(
+    {
+      status: 'running',
+      mode: 'flowtime',
+      minutes: 25,
+      targetEndTime: null,
+      remainingAtPause: null,
+      startedAt: now - 300_000,
+      elapsedAtPause: null,
+      taskId: 't1',
+      taskTitle: '深度写作',
+      alsoCheckIn: true,
+    },
+    now,
+  )
+  assert.equal(flowRun.kind, 'running')
+  if (flowRun.kind === 'running') {
+    assert.equal(flowRun.session.mode, 'flowtime')
+    assert.equal(flowRun.elapsedSeconds, 300)
+  }
+
+  // Paused flowtime
+  const flowPause = sanitizePersistedFocus(
+    {
+      status: 'paused',
+      mode: 'flowtime',
+      minutes: 25,
+      targetEndTime: null,
+      remainingAtPause: null,
+      startedAt: null,
+      elapsedAtPause: 420,
+      taskId: null,
+      taskTitle: null,
+      alsoCheckIn: false,
+    },
+    now,
+  )
+  assert.equal(flowPause.kind, 'paused')
+  if (flowPause.kind === 'paused') {
+    assert.equal(flowPause.session.mode, 'flowtime')
+    assert.equal(flowPause.elapsedSeconds, 420)
+  }
+
+  // Stale flowtime (> 180 min) auto-settles at cap
+  const flowStale = sanitizePersistedFocus(
+    {
+      status: 'running',
+      mode: 'flowtime',
+      minutes: 25,
+      startedAt: now - 200 * 60_000,
+      taskId: null,
+      taskTitle: null,
+      alsoCheckIn: false,
+    },
+    now,
+  )
+  assert.equal(flowStale.kind, 'settle-stale')
+  if (flowStale.kind === 'settle-stale') {
+    assert.equal(flowStale.session.minutes, 180)
+  }
+
+  // Invalid flowtime (negative elapsedAtPause or future startedAt)
+  assert.equal(
+    sanitizePersistedFocus({ status: 'paused', mode: 'flowtime', elapsedAtPause: -10 }, now).kind,
+    'invalid',
+  )
+  assert.equal(
+    sanitizePersistedFocus({ status: 'running', mode: 'flowtime', startedAt: now + 120_000 }, now).kind,
+    'invalid',
+  )
+})

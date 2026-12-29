@@ -4,9 +4,11 @@ import type {
   Badge,
   CheckIn,
   DiaryEntry,
+  FocusMode,
   FocusSession,
   MoodLog,
   Note,
+  Repeat,
   Task,
   TaskCategory,
   ThemeMode,
@@ -15,11 +17,14 @@ import type {
 import { BADGE_MAP } from '../data/badges'
 import { NOTE_COLORS, TASK_CATEGORIES, findPreset } from '../data/presets'
 import { dateAt, isValidDateKey, todayStr } from '../lib/date'
+import { MAX_WATER_CUPS } from '../lib/stats'
+import { mergeTags } from '../lib/tags'
 import { uid } from '../lib/uid'
 
 /**
  * 独立存储模块：整个 App 的所有数据读写都必须经过这里。
- * 启动、迁移和导入统一走 normalizeData，畸形备份不会进入渲染层。
+ * 启动、迁移和导入统一走 normalizeData，畸形备份不会进入渲染层，
+ * 且 100% 向后兼容已有 localStorage 数据。
  */
 
 export const STORAGE_KEY = 'xiaochengjiu/data/v1'
@@ -28,7 +33,7 @@ const CORRUPT_KEY = 'xiaochengjiu/data/corrupt'
 const FOCUS_ACTIVE_KEY = 'xiaochengjiu/focus/active'
 const DATA_VERSION = 1
 const MAX_WALLPAPER_DATA_URL = 1_200_000
-const MAX_ICON_DATA_URL = 800_000
+export const MAX_ICON_DATA_URL = 800_000
 const SNAPSHOT_STRIP_THRESHOLD_BYTES = 800 * 1024
 const QUOTA_BYTES = 5 * 1024 * 1024
 
@@ -99,6 +104,34 @@ function asCategory(value: unknown): TaskCategory | undefined {
     : undefined
 }
 
+function asRepeat(value: unknown): Repeat {
+  if (value === 'daily' || value === 'once' || value === 'weekdays' || value === 'weekly_target') {
+    return value
+  }
+  return 'once'
+}
+
+function asWeekdays(value: unknown): number[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: number[] = []
+  for (const item of value) {
+    const n = Number(item)
+    if (Number.isInteger(n) && n >= 0 && n <= 6 && !out.includes(n)) out.push(n)
+  }
+  return out.length > 0 ? out.sort((a, b) => a - b) : undefined
+}
+
+function asTagList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: string[] = []
+  for (const item of value) {
+    const tag = asText(item, 12).trim()
+    if (tag && !out.includes(tag)) out.push(tag)
+    if (out.length >= 12) break
+  }
+  return out.length > 0 ? out : undefined
+}
+
 function estimateBytes(text: string): number {
   return text.length * 2
 }
@@ -155,7 +188,7 @@ function normalizeSettings(value: unknown): AppSettings {
     ? reminderRaw.time
     : '21:00'
 
-  // 卡片通透度：0.3~1，非法值回落到完全不透明
+  // 卡片不透明度：0.3~1，非法值回落到完全实色
   const alphaRaw = typeof raw.cardAlpha === 'number' && Number.isFinite(raw.cardAlpha) ? raw.cardAlpha : 1
   const cardAlpha = Math.min(1, Math.max(0.3, alphaRaw))
 
@@ -165,6 +198,9 @@ function normalizeSettings(value: unknown): AppSettings {
     theme: asTheme(raw.theme),
     reminder: { enabled: reminderRaw.enabled === true, time },
     cardAlpha,
+  }
+  if (typeof raw.showFiveDayStrip === 'boolean') {
+    settings.showFiveDayStrip = raw.showFiveDayStrip
   }
   const icon = asText(raw.customIcon, MAX_ICON_DATA_URL + 1)
   if (icon.startsWith('data:image/') && icon.length <= MAX_ICON_DATA_URL) settings.customIcon = icon
@@ -194,11 +230,21 @@ export function normalizeData(value: unknown): AppData {
       if (taskIds.has(id)) continue
       taskIds.add(id)
       const category = asCategory(item.category)
+      const repeat = asRepeat(item.repeat)
+      const weekdays = repeat === 'weekdays' ? (asWeekdays(item.weekdays) ?? [1, 2, 3, 4, 5]) : undefined
+      const weeklyTarget =
+        repeat === 'weekly_target'
+          ? Math.min(7, Math.max(1, Math.round(Number(item.weeklyTarget) || 3)))
+          : undefined
+      const cue = asText(item.cue, 40).trim() || undefined
       tasks.push({
         id,
         title,
-        repeat: item.repeat === 'daily' ? 'daily' : 'once',
+        repeat,
         ...(category ? { category } : {}),
+        ...(weekdays ? { weekdays } : {}),
+        ...(weeklyTarget ? { weeklyTarget } : {}),
+        ...(cue ? { cue } : {}),
         createdAt: asTime(item.createdAt, now),
         archived: item.archived === true,
       })
@@ -218,11 +264,15 @@ export function normalizeData(value: unknown): AppData {
       let id = asId(item.id)
       while (checkInIds.has(id)) id = uid()
       checkInIds.add(id)
+      const status = item.status === 'skipped' ? 'skipped' : item.status === 'done' ? 'done' : undefined
+      const note = asText(item.note, 200).trim() || undefined
       checkIns.push({
         id,
         taskId,
         date: item.date,
         completedAt: asTime(item.completedAt, dateAt(item.date, 20) ?? now),
+        ...(status ? { status } : {}),
+        ...(note ? { note } : {}),
       })
     }
   }
@@ -283,6 +333,7 @@ export function normalizeData(value: unknown): AppData {
       const createdAt = asTime(item.createdAt, now)
       const weather = asText(item.weather, 20).trim() || undefined
       const mood = asText(item.mood, 20).trim() || undefined
+      const tags = mergeTags(asTagList(item.tags), text)
       diaryIds.add(id)
       diaries.push({
         id,
@@ -290,6 +341,7 @@ export function normalizeData(value: unknown): AppData {
         text,
         ...(weather ? { weather } : {}),
         ...(mood ? { mood } : {}),
+        ...(tags.length ? { tags } : {}),
         createdAt,
         updatedAt: Math.max(createdAt, asTime(item.updatedAt, createdAt)),
       })
@@ -308,12 +360,14 @@ export function normalizeData(value: unknown): AppData {
       const color = typeof item.color === 'string' && NOTE_COLORS.some((c) => c.id === item.color)
         ? item.color
         : 'amber'
+      const tags = mergeTags(asTagList(item.tags), text)
       noteIds.add(id)
       notes.push({
         id,
         text,
         color,
         pinned: item.pinned === true,
+        ...(tags.length ? { tags } : {}),
         createdAt,
         updatedAt: Math.max(createdAt, asTime(item.updatedAt, createdAt)),
       })
@@ -332,12 +386,19 @@ export function normalizeData(value: unknown): AppData {
       const rawTaskId = asText(item.taskId, 100).trim()
       const taskId = rawTaskId && taskIds.has(rawTaskId) ? rawTaskId : undefined
       const taskTitle = asText(item.taskTitle, 60).trim() || undefined
+      const mode: FocusMode | undefined =
+        item.mode === 'flowtime' || item.mode === 'pomodoro' ? item.mode : undefined
+      const category = asCategory(item.category)
+      const reflection = asText(item.reflection, 200).trim() || undefined
       focusSessions.push({
         id,
         date: item.date,
         minutes,
         ...(taskId ? { taskId } : {}),
         ...(taskTitle ? { taskTitle } : {}),
+        ...(mode ? { mode } : {}),
+        ...(category ? { category } : {}),
+        ...(reflection ? { reflection } : {}),
         completedAt: asTime(item.completedAt, now),
       })
     }
@@ -347,7 +408,7 @@ export function normalizeData(value: unknown): AppData {
   if (isRecord(raw.waterLogs)) {
     for (const [k, v] of Object.entries(raw.waterLogs)) {
       if (!isValidDateKey(k)) continue
-      const cups = Math.min(16, Math.max(0, Math.round(Number(v) || 0)))
+      const cups = Math.min(MAX_WATER_CUPS, Math.max(0, Math.round(Number(v) || 0)))
       if (cups > 0) waterLogs[k] = cups
     }
   }
@@ -449,12 +510,11 @@ function validateBackupBeforeNormalize(payload: Record<string, unknown>) {
   }
 }
 
-/** 导入前预检：兼容 {app,schema,data} 外壳（备份文件顶层包装），严格校验脏日期与非法时间戳 */
+/** 导入前预检：兼容 {app,schema,data} 外壳，严格校验脏日期与非法时间戳 */
 export function normalizeBackup(value: unknown): AppData {
   if (!isRecord(value)) {
     throw new Error('备份文件格式无法识别，请选择从「小成就」导出的 JSON 备份文件')
   }
-  // 外壳解包：允许 { app, schema, data: {...} } 形式的完整备份文件
   const payload = isRecord(value.data) && Array.isArray((value.data as Record<string, unknown>).tasks) ? value.data : value
   if (!Array.isArray(payload.tasks) || !Array.isArray(payload.checkIns)) {
     throw new Error('备份文件缺少任务或打卡数据，请检查文件是否完整')
@@ -485,7 +545,7 @@ function stripSnapshotMedia(data: AppData): AppData {
   }
 }
 
-/** 导入覆盖前保存安全快照；若含媒体超过 800KB 或写入触发配额异常，自动剥离壁纸与图标后重试 */
+/** 导入覆盖后保存导入前安全快照；若含媒体超过 800KB 或写入触发配额异常，自动剥离壁纸与图标后重试 */
 export function savePreImportSnapshot(data: AppData): {
   ok: boolean
   meta: PreImportSnapshotMeta | null
@@ -526,6 +586,23 @@ export function savePreImportSnapshot(data: AppData): {
   } catch {
     return { ok: false, meta: null, strippedMedia: false }
   }
+}
+
+/**
+ * 事务化导入写入（修复 P1 #12）：
+ * 先将新数据落盘到主存储，避免提前写快照挤占配额导致主数据写入 QuotaExceededError；
+ * 若主数据保存失败，原有主数据与原有快照纹丝不动；主数据成功后再将内存中的 previous 写入安全快照。
+ */
+export async function commitImportTransactional(
+  previous: AppData,
+  next: AppData,
+): Promise<{
+  saved: boolean
+  snapshot: { ok: boolean; meta: PreImportSnapshotMeta | null; strippedMedia: boolean }
+}> {
+  await saveData(next)
+  const snapshot = savePreImportSnapshot(previous)
+  return { saved: true, snapshot }
 }
 
 function readStoredSnapshot(): StoredPreImportSnapshot | null {
@@ -621,23 +698,23 @@ export function createSeedData(): AppData {
   const now = Date.now()
   const today = todayStr()
 
-  const mkTask = (title: string, repeat: Task['repeat'], category: TaskCategory, createdDaysAgo: number): Task => ({
+  const mkTask = (title: string, repeat: Task['repeat'], category: TaskCategory, createdDaysAgo: number, cue?: string): Task => ({
     id: uid(),
     title,
     repeat,
     category,
+    ...(cue ? { cue } : {}),
     createdAt: dateAt(addDaysSafe(today, -createdDaysAgo), 8, 30) ?? now,
     archived: false,
   })
 
-  const walk = mkTask('晨间散步 20 分钟', 'daily', 'health', 9)
+  const walk = mkTask('晨间散步 20 分钟', 'daily', 'health', 9, '出门顺便晒晒太阳')
   const water = mkTask('喝够 8 杯温水', 'daily', 'health', 9)
-  const read = mkTask('睡前阅读 10 页书', 'daily', 'study', 8)
+  const read = mkTask('睡前阅读 10 页书', 'daily', 'study', 8, '睡前先把书放枕边')
   const meditate = mkTask('静心冥想 5 分钟', 'daily', 'mind', 6)
   const desk = mkTask('整理书桌与充电线', 'once', 'life', 7)
   const tasks = [walk, water, read, meditate, desk]
 
-  // 近 8 天的打卡：每天至少 1 次（连胜 9 天，含今天），分布有疏密更真实
   const plan: [number, Task[]][] = [
     [-8, [walk, water, read]],
     [-7, [walk, water]],
@@ -718,7 +795,8 @@ export function createSeedData(): AppData {
       date: today,
       weather: '☀️ 晴朗',
       mood: '😊 开心',
-      text: '今天开始用「小成就」记录自己。早上出门散步的时候微风很舒服，突然觉得坚持一件小事也没那么难，不需要宏大的目标，只要每天给自己一点点正反馈就很好。',
+      tags: ['晨间', '微习惯'],
+      text: '今天开始用「小成就」记录自己。早上出门散步的时候微风很舒服，突然觉得坚持一件小事也没那么难，不需要宏大的目标，只要每天给自己一点点正反馈就很好。#晨间 #微习惯',
       createdAt: now - 3 * 3600_000,
       updatedAt: now - 3 * 3600_000,
     },
@@ -727,7 +805,8 @@ export function createSeedData(): AppData {
       date: addDaysSafe(today, -3),
       weather: '🍃 微风',
       mood: '🙂 平静',
-      text: '今日三件小确幸：\n1. 买到了很甜的砂糖橘\n2. 睡前读完了第十章\n3. 按时喝够了八杯水',
+      tags: ['小确幸'],
+      text: '今日三件小确幸：\n1. 买到了很甜的砂糖橘\n2. 睡前读完了第十章\n3. 按时喝够了八杯水 #小确幸',
       createdAt: dayTs(-3, 21),
       updatedAt: dayTs(-3, 21),
     },
@@ -735,25 +814,28 @@ export function createSeedData(): AppData {
   const notes: Note[] = [
     {
       id: uid(),
-      text: '记得周末给爸妈打个视频电话 ☎️',
+      text: '记得周末给爸妈打个视频电话 #家人',
       color: 'amber',
       pinned: true,
+      tags: ['家人'],
       createdAt: now - 5 * 3600_000,
       updatedAt: now - 5 * 3600_000,
     },
     {
       id: uid(),
-      text: '想读的书单：\n· 《微习惯》\n· 《蛤蟆先生去看心理医生》',
+      text: '想读的书单：\n· 《微习惯》\n· 《蛤蟆先生去看心理医生》 #书单',
       color: 'sky',
       pinned: false,
+      tags: ['书单'],
       createdAt: now - 26 * 3600_000,
       updatedAt: now - 26 * 3600_000,
     },
     {
       id: uid(),
-      text: '累的时候就先做 5 分钟，开始本身就是胜利 🌱',
+      text: '累的时候就先做 5 分钟，开始本身就是胜利 #心法',
       color: 'rose',
       pinned: false,
+      tags: ['心法'],
       createdAt: now - 48 * 3600_000,
       updatedAt: now - 48 * 3600_000,
     },
@@ -766,6 +848,8 @@ export function createSeedData(): AppData {
       taskTitle: read.title,
       date: addDaysSafe(today, -1),
       minutes: 25,
+      mode: 'pomodoro',
+      category: 'study',
       completedAt: dayTs(-1, 21),
     },
     {
@@ -774,6 +858,8 @@ export function createSeedData(): AppData {
       taskTitle: walk.title,
       date: today,
       minutes: 20,
+      mode: 'pomodoro',
+      category: 'health',
       completedAt: now - 2 * 3600_000,
     },
   ]
@@ -822,7 +908,6 @@ function corruptResult(raw: string): LoadResult {
 export async function loadData(): Promise<LoadResult> {
   const rawText = localStorage.getItem(STORAGE_KEY)
   if (rawText === null) {
-    // 首次启动默认装载温暖的示例数据，方便立即体验打卡、连胜、热力图、日记与便签；在「我的」可一键清空。
     const fresh = createSeedData()
     try {
       await saveData(fresh)

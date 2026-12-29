@@ -4,8 +4,12 @@ import {
   adherence,
   categoryBreakdown,
   focusSummary,
+  getDaySnapshot,
+  getFocusTimeOfDay,
   getGrowthLevel,
+  getHabitStrength,
   getLongestStreak,
+  getMoodInsights,
   getStreak,
   getTaskStreak,
   getTaskTotalCount,
@@ -14,9 +18,11 @@ import {
   weeklyActivity,
 } from './stats'
 import { evaluateBadges } from '../data/badges'
+import { extractHashTags } from './tags'
+import { buildMarkdownExport } from './export'
 import type { AppData, CheckIn, Task } from '../data/types'
 import { defaultSettings } from '../storage'
-import { addDays, todayStr } from './date'
+import { addDays, dateAt, todayStr } from './date'
 
 const sampleTasks: Task[] = [
   { id: 't1', title: '晨起喝水', repeat: 'daily', category: 'health', createdAt: 1000, archived: false },
@@ -47,6 +53,99 @@ test('getTodayStatus partitions pending and completed tasks for target date', ()
   const statusYesterday = getTodayStatus(sampleTasks, sampleCheckIns, '2026-11-07')
   assert.equal(statusYesterday.completed, 1)
   assert.equal(statusYesterday.pending.length, 2)
+})
+
+test('archiving a task preserves historical completions in getTodayStatus and getWeeklyOverview while hiding from pending', () => {
+  const archivedTasks: Task[] = [
+    { ...sampleTasks[0], archived: true },
+    sampleTasks[1],
+    sampleTasks[2],
+  ]
+
+  // 2026-11-07: archived t1 was completed on this date -> must stay in doneToday!
+  const pastStatus = getTodayStatus(archivedTasks, sampleCheckIns, '2026-11-07')
+  assert.equal(pastStatus.completed, 1)
+  assert.equal(pastStatus.doneToday[0].task.id, 't1')
+  assert.equal(pastStatus.pending.some((t) => t.id === 't1'), false)
+
+  // 2026-11-09: archived t1 has no check-in -> must NOT appear in pending or doneToday
+  const futureStatus = getTodayStatus(archivedTasks, sampleCheckIns, '2026-11-09')
+  assert.equal(futureStatus.pending.some((t) => t.id === 't1'), false)
+  assert.equal(futureStatus.doneToday.some((d) => d.task.id === 't1'), false)
+
+  // WeeklyOverview keeps historical completions consistent with StatsPage
+  const overview = getWeeklyOverview(
+    { tasks: archivedTasks, checkIns: sampleCheckIns, moodLogs: [] },
+    '2026-11-08',
+  )
+  assert.equal(overview.totalCompletedTasks, 4)
+  assert.equal(overview.activeDaysCount, 3)
+})
+
+test('skipped check-ins preserve streak and habit strength without inflating XP or done counts', () => {
+  const task = sampleTasks[0]
+  const checkInsWithSkip: CheckIn[] = [
+    { id: 's1', taskId: 't1', date: '2026-11-05', completedAt: 1000, status: 'done' },
+    { id: 's2', taskId: 't1', date: '2026-11-06', completedAt: 2000, status: 'done' },
+    { id: 's3', taskId: 't1', date: '2026-11-07', completedAt: 3000, status: 'skipped' },
+    { id: 's4', taskId: 't1', date: '2026-11-08', completedAt: 4000, status: 'done' },
+  ]
+
+  // Streak bridges over 11-07 rest day -> 3 done days preserved
+  assert.equal(getStreak(checkInsWithSkip, '2026-11-08'), 3)
+  assert.equal(getTaskStreak('t1', checkInsWithSkip, '2026-11-08'), 3)
+  assert.equal(getLongestStreak(checkInsWithSkip), 3)
+  // Skipped does not count as done in total count or XP
+  assert.equal(getTaskTotalCount('t1', checkInsWithSkip), 3)
+  const growth = getGrowthLevel(
+    { checkIns: checkInsWithSkip, moodLogs: [], diaries: [], notes: [] },
+    '2026-11-08',
+  )
+  assert.equal(growth.totalXP, 30)
+
+  // On the skipped date itself, task is in skippedToday and neither in pending nor doneToday
+  const skipDayStatus = getTodayStatus([task], checkInsWithSkip, '2026-11-07')
+  assert.equal(skipDayStatus.skippedToday.length, 1)
+  assert.equal(skipDayStatus.pending.length, 0)
+  assert.equal(skipDayStatus.doneToday.length, 0)
+
+  // Habit strength with a skipped day stays strictly higher than with an unexcused missed day
+  const checkInsWithMiss = checkInsWithSkip.filter((c) => c.id !== 's3')
+  const strengthWithSkip = getHabitStrength(task, checkInsWithSkip, '2026-11-08')
+  const strengthWithMiss = getHabitStrength(task, checkInsWithMiss, '2026-11-08')
+  assert.ok(strengthWithSkip > strengthWithMiss)
+  assert.ok(strengthWithSkip > 0 && strengthWithSkip <= 100)
+})
+
+test('flexible repeats (weekdays and weekly_target) schedule accurately in getTodayStatus', () => {
+  const weekdayTask: Task = {
+    id: 'tw',
+    title: '工作日专注',
+    repeat: 'weekdays',
+    weekdays: [1, 2, 3, 4, 5],
+    createdAt: 1000,
+    archived: false,
+  }
+  const weeklyTargetTask: Task = {
+    id: 'tt',
+    title: '每周运动 2 次',
+    repeat: 'weekly_target',
+    weeklyTarget: 2,
+    createdAt: 1000,
+    archived: false,
+  }
+
+  // 2026-11-08 is Sunday (day 0) -> weekdayTask should not be pending; 2026-11-09 is Monday (day 1) -> pending
+  assert.equal(getTodayStatus([weekdayTask], [], '2026-11-08').pending.length, 0)
+  assert.equal(getTodayStatus([weekdayTask], [], '2026-11-09').pending.length, 1)
+
+  // weekly_target: once completed 2 times within Mon 11-02 .. Sun 11-08, no longer pending on 11-08
+  const twoThisWeek: CheckIn[] = [
+    { id: 'w1', taskId: 'tt', date: '2026-11-03', completedAt: 1000 },
+    { id: 'w2', taskId: 'tt', date: '2026-11-05', completedAt: 2000 },
+  ]
+  assert.equal(getTodayStatus([weeklyTargetTask], twoThisWeek.slice(0, 1), '2026-11-08').pending.length, 1)
+  assert.equal(getTodayStatus([weeklyTargetTask], twoThisWeek, '2026-11-08').pending.length, 0)
 })
 
 test('categoryBreakdown, weeklyActivity, and getWeeklyOverview aggregate check-ins properly', () => {
@@ -89,7 +188,7 @@ test('categoryBreakdown, weeklyActivity, and getWeeklyOverview aggregate check-i
   assert.equal(lastDay.diaryCount, 1)
 })
 
-test('focusSummary, getGrowthLevel, and evaluateBadges work with focus sessions and waterLogs', () => {
+test('focusSummary, getGrowthLevel max level, and evaluateBadges work accurately', () => {
   const summary = focusSummary(
     [
       { id: 'f1', date: '2026-11-08', minutes: 25, completedAt: 1000 },
@@ -113,8 +212,6 @@ test('focusSummary, getGrowthLevel, and evaluateBadges work with focus sessions 
     waterLogs: { '2026-11-08': 5 },
     settings: defaultSettings(),
   }
-  // 徽章判定以「今天」为基准计算连胜，这里用相对今天的三天，
-  // 避免测试写死日期后隔天就变红
   const recentCheckIns: CheckIn[] = [0, 1, 2].map((i) => ({
     id: `r${i}`,
     taskId: 't1',
@@ -134,6 +231,66 @@ test('focusSummary, getGrowthLevel, and evaluateBadges work with focus sessions 
   const growth = getGrowthLevel(appData, '2026-11-08')
   assert.equal(growth.totalXP, 4 * 10 + 25 + 5 * 2)
   assert.equal(growth.level, 1)
+  assert.equal(growth.isMaxLevel, false)
+
+  // Max level tier (Lv.8 >= 3200 XP) sets isMaxLevel = true and progressPct = 100
+  const maxGrowth = getGrowthLevel(
+    {
+      checkIns: [],
+      moodLogs: [],
+      diaries: [],
+      notes: [],
+      focusSessions: [{ id: 'huge', date: '2026-11-08', minutes: 4000, completedAt: 1000 }],
+    },
+    '2026-11-08',
+  )
+  assert.equal(maxGrowth.level, 8)
+  assert.equal(maxGrowth.isMaxLevel, true)
+  assert.equal(maxGrowth.progressPct, 100)
+})
+
+test('getFocusTimeOfDay, getMoodInsights, getDaySnapshot, extractHashTags, and buildMarkdownExport work', () => {
+  const morningTs = dateAt('2026-11-08', 9, 0) ?? 1000
+  const eveningTs = dateAt('2026-11-08', 20, 0) ?? 2000
+  const tod = getFocusTimeOfDay([
+    { id: 'f1', date: '2026-11-08', minutes: 45, completedAt: morningTs },
+    { id: 'f2', date: '2026-11-08', minutes: 15, completedAt: eveningTs },
+  ])
+  assert.equal(tod.peak?.id, 'morning')
+  assert.equal(tod.peak?.percent, 75)
+
+  const appData: AppData = {
+    version: 1,
+    tasks: sampleTasks,
+    checkIns: sampleCheckIns,
+    moodLogs: [
+      { id: 'm1', date: '2026-11-06', emoji: '😊', score: 5, tags: ['开心'], text: 'good', createdAt: 1000 },
+      { id: 'm2', date: '2026-11-07', emoji: '😊', score: 5, tags: ['开心'], text: 'great', createdAt: 2000 },
+      { id: 'm3', date: '2026-11-05', emoji: '😐', score: 3, tags: ['疲惫'], text: 'tired', createdAt: 3000 },
+    ],
+    badges: [],
+    diaries: [{ id: 'd1', date: '2026-11-08', text: '今天很开心 #晨间 #复盘', createdAt: 4000, updatedAt: 4000 }],
+    notes: [],
+    focusSessions: [{ id: 'f1', date: '2026-11-08', minutes: 25, completedAt: morningTs, mode: 'flowtime' }],
+    waterLogs: { '2026-11-08': 8 },
+    settings: defaultSettings(),
+  }
+
+  const insights = getMoodInsights(appData)
+  assert.ok(insights.some((i) => i.id === 'habit-mood'))
+
+  const snap = getDaySnapshot(appData, '2026-11-08')
+  assert.equal(snap.doneTasks.length, 2)
+  assert.equal(snap.focusMinutes, 25)
+  assert.equal(snap.waterCups, 8)
+  assert.equal(snap.diaries.length, 1)
+
+  assert.deepEqual(extractHashTags('散步很棒 #晨间 #微习惯 #晨间'), ['晨间', '微习惯'])
+
+  const md = buildMarkdownExport(appData, '2026-11-08')
+  assert.ok(md.includes('# 小成就 · 个人成长手账归档'))
+  assert.ok(md.includes('晨起喝水'))
+  assert.ok(md.includes('今天很开心'))
 })
 
 test('adherence and longestStreak handle gaps gracefully', () => {
@@ -148,7 +305,6 @@ test('deleting a task with cascaded checkIn cleanup resets streak, daily count, 
   const tasksAfterDelete = sampleTasks.filter((t) => t.id !== 't1')
   const checkInsAfterDelete = sampleCheckIns.filter((c) => c.taskId !== 't1')
 
-  // 原先 t1 贡献了 11-06、11-07、11-08 三天连胜；删除 t1 并级联清理 checkIns 后，只剩 t2 在 11-08 的打卡
   assert.equal(getStreak(checkInsAfterDelete, '2026-11-08'), 1)
   assert.equal(getTaskTotalCount('t1', checkInsAfterDelete), 0)
 
@@ -167,7 +323,6 @@ test('deleting a task with cascaded checkIn cleanup resets streak, daily count, 
 })
 
 test('recreating a once task after deletion does not stay hidden due to orphan checkIns', () => {
-  // 模拟：t-once 在 2026-11-06 打卡完成，随后被删除并级联清除了 checkIns，之后重建了同 ID 的单次任务
   const onceTask: Task = { id: 't-once', title: '交材料', repeat: 'once', createdAt: 2000, archived: false }
   const cleanedCheckIns = sampleCheckIns.filter((c) => c.taskId !== 't-once')
 

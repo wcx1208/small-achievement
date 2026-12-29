@@ -6,13 +6,20 @@ interface ProgressRingProps {
   progress: number
   size?: number
   stroke?: number
+  startColor?: string
+  endColor?: string
   children?: ReactNode
 }
 
-/** 今日完成度进度环：SVG 双圆 + stroke-dashoffset 过渡动画（≤300ms） */
-export function ProgressRing({ progress, size = 96, stroke = 10, children }: ProgressRingProps) {
-  // 渐变 ID 全局唯一化：TodayPage 与 FocusModal 可能同时挂载两个进度环，
-  // 共用硬编码 id 会让其中一个描边失效（Opus/Neon 报告 P0 #5）
+/** iOS 精致进度圆环：SVG 双圆 + 唯一渐变 ID + 平滑 stroke-dashoffset 过渡 */
+export function ProgressRing({
+  progress,
+  size = 96,
+  stroke = 9,
+  startColor = '#FF9F43',
+  endColor = '#FF6B2C',
+  children,
+}: ProgressRingProps) {
   const gradId = useId()
   const r = (size - stroke) / 2
   const c = 2 * Math.PI * r
@@ -26,7 +33,7 @@ export function ProgressRing({ progress, size = 96, stroke = 10, children }: Pro
           r={r}
           fill="none"
           strokeWidth={stroke}
-          className="stroke-orange-100 dark:stroke-slate-700"
+          stroke="var(--surface-track)"
         />
         <circle
           cx={size / 2}
@@ -38,12 +45,12 @@ export function ProgressRing({ progress, size = 96, stroke = 10, children }: Pro
           strokeLinecap="round"
           strokeDasharray={c}
           strokeDashoffset={c * (1 - p)}
-          style={{ transition: 'stroke-dashoffset 0.3s cubic-bezier(0.22, 1, 0.36, 1)' }}
+          style={{ transition: 'stroke-dashoffset 0.32s cubic-bezier(0.22, 1, 0.36, 1)' }}
         />
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="#FFC53D" />
-            <stop offset="100%" stopColor="#F97316" />
+            <stop offset="0%" stopColor={startColor} />
+            <stop offset="100%" stopColor={endColor} />
           </linearGradient>
         </defs>
       </svg>

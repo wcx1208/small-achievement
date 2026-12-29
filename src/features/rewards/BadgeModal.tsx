@@ -19,12 +19,16 @@ export function BadgeModal({ def, onClose }: BadgeModalProps) {
   return (
     <Modal open onClose={onClose} closeOnBackdrop={false}>
       <div className="anim-badge-pop text-center">
-        <div className="text-6xl">{def.emoji}</div>
-        <p className="mt-3 text-xs font-semibold tracking-[0.3em] text-orange-400">徽章解锁</p>
-        <h3 className="mt-1 text-xl font-bold text-slate-800">{def.name}</h3>
-        <p className="mt-1 text-sm text-slate-500">{def.desc}</p>
-        <button onClick={onClose} className="btn-primary mt-6 w-full">
-          太棒啦，收下！
+        <div className="mx-auto grid h-20 w-20 place-items-center rounded-3xl bg-orange-500/12 text-5xl">
+          {def.emoji}
+        </div>
+        <p className="mt-3 text-xs font-semibold tracking-[0.26em] text-[var(--accent-primary)]">
+          成就解锁
+        </p>
+        <h3 className="mt-1 text-xl font-bold text-[var(--text-primary)]">{def.name}</h3>
+        <p className="mt-1 text-sm text-[var(--text-muted)]">{def.desc}</p>
+        <button type="button" onClick={onClose} className="btn-primary mt-6 w-full">
+          收下这枚徽章
         </button>
       </div>
     </Modal>

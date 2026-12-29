@@ -1,12 +1,15 @@
+import type { ComponentType } from 'react'
 import { hapticTap } from '../lib/haptics'
+import { BarChartIcon, BookOpenIcon, SunIcon, UserCircleIcon } from './Icons'
+import type { IconProps } from './Icons'
 
 export type TabId = 'today' | 'journal' | 'stats' | 'me'
 
-const TABS: { id: TabId; icon: string; label: string }[] = [
-  { id: 'today', icon: '☀️', label: '今日' },
-  { id: 'journal', icon: '📖', label: '手账' },
-  { id: 'stats', icon: '📊', label: '统计' },
-  { id: 'me', icon: '⭐', label: '我的' },
+const TABS: { id: TabId; Icon: ComponentType<IconProps>; label: string }[] = [
+  { id: 'today', Icon: SunIcon, label: '今日' },
+  { id: 'journal', Icon: BookOpenIcon, label: '手账' },
+  { id: 'stats', Icon: BarChartIcon, label: '统计' },
+  { id: 'me', Icon: UserCircleIcon, label: '我的' },
 ]
 
 interface BottomNavProps {
@@ -14,35 +17,33 @@ interface BottomNavProps {
   onChange: (t: TabId) => void
 }
 
-/** 底部四 Tab 导航（移动端拇指热区直达 今日 / 手账 / 统计 / 我的，带触感反馈） */
+/** iOS 悬浮药丸底栏：高不透明度毛玻璃底座（零穿透文字干扰）+ 矢量图标 + 激活胶囊 */
 export function BottomNav({ tab, onChange }: BottomNavProps) {
   return (
     <nav
       aria-label="主导航"
-      className="nav-panel fixed inset-x-0 bottom-0 z-30 border-t lg:hidden"
+      className="pointer-events-none fixed inset-x-0 bottom-[calc(0.65rem+env(safe-area-inset-bottom))] z-30 flex justify-center px-4 lg:hidden"
     >
-      <div className="mx-auto grid max-w-md grid-cols-4 items-stretch pb-[env(safe-area-inset-bottom)]">
-        {TABS.map((t) => {
-          const active = tab === t.id
+      <div className="nav-pill-dock pointer-events-auto grid w-full max-w-[360px] grid-cols-4 items-center gap-1 rounded-full p-1.5">
+        {TABS.map(({ id, Icon, label }) => {
+          const active = tab === id
           return (
             <button
-              key={t.id}
+              key={id}
               type="button"
               onClick={() => {
                 if (!active) hapticTap()
-                onChange(t.id)
+                onChange(id)
               }}
-              className={`relative flex min-h-[56px] flex-col items-center justify-center gap-0.5 py-2 text-[11px] transition-all active:scale-95 ${
-                active ? 'text-orange-500' : 'text-slate-400 dark:text-slate-500'
+              aria-current={active ? 'page' : undefined}
+              className={`relative flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-full py-1.5 text-[11px] transition-all duration-150 active:scale-95 ${
+                active
+                  ? 'bg-orange-500/12 text-[var(--accent-primary)] dark:bg-orange-400/16'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <span className={`text-xl transition-transform duration-200 ${active ? 'scale-110' : 'scale-100 opacity-75'}`}>
-                {t.icon}
-              </span>
-              <span className={active ? 'font-bold' : 'font-medium'}>{t.label}</span>
-              {active && (
-                <span className="absolute bottom-1 h-1 w-4 rounded-full bg-orange-500 shadow-xs" />
-              )}
+              <Icon size={20} strokeWidth={active ? 2.15 : 1.75} filled={active} />
+              <span className={active ? 'font-semibold tracking-tight' : 'font-medium'}>{label}</span>
             </button>
           )
         })}

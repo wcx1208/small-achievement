@@ -1,5 +1,5 @@
 import type { AppData } from './types'
-import { getStreak } from '../lib/stats'
+import { getStreak, isDoneCheckIn } from '../lib/stats'
 
 /** 徽章定义与解锁判定（支持进度百分比计算） */
 
@@ -123,7 +123,7 @@ export const BADGE_MAP: Record<string, BadgeDef> = Object.fromEntries(BADGES.map
 
 export function badgeStats(data: AppData): BadgeStats {
   return {
-    totalCheckIns: data.checkIns.length,
+    totalCheckIns: data.checkIns.filter(isDoneCheckIn).length,
     streak: getStreak(data.checkIns),
     moodCount: data.moodLogs.length,
     diaryCount: data.diaries.length,

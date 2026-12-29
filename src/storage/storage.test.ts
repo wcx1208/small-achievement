@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   clearPreImportSnapshot,
+  commitImportTransactional,
   createSeedData,
   defaultSettings,
   getPreImportSnapshotMeta,
@@ -268,4 +269,63 @@ test('pre-import snapshot save/load/clear and automatic media stripping + storag
   const loadedFromMain = await loadData()
   assert.equal(loadedFromMain.data.tasks.length, seed.tasks.length)
   assert.ok(store.has(STORAGE_KEY))
+})
+
+test('normalizeData preserves new optional fields and enforces 12-cup water cap cleanly', () => {
+  const payload = {
+    version: 1,
+    tasks: [
+      { id: 'w1', title: '工作日跑步', repeat: 'weekdays', weekdays: [1, 3, 5], cue: '换好跑鞋', createdAt: 1000, archived: false },
+      { id: 't1', title: '每周冥想', repeat: 'weekly_target', weeklyTarget: 4, createdAt: 1000, archived: false },
+    ],
+    checkIns: [
+      { id: 'c1', taskId: 'w1', date: '2026-11-08', completedAt: 1000, status: 'skipped', note: '下雨休整' },
+    ],
+    diaries: [
+      { id: 'd1', date: '2026-11-08', text: '今天读完一章 #阅读 #晚安', createdAt: 1000, updatedAt: 1000 },
+    ],
+    notes: [
+      { id: 'n1', text: '周末去公园 #生活', color: 'sky', pinned: true, createdAt: 1000, updatedAt: 1000 },
+    ],
+    focusSessions: [
+      { id: 'f1', taskId: 'w1', taskTitle: '工作日跑步', date: '2026-11-08', minutes: 30, mode: 'flowtime', category: 'health', reflection: '状态很好', completedAt: 1000 },
+    ],
+    waterLogs: { '2026-11-08': 18 },
+    settings: { ...defaultSettings(), showFiveDayStrip: true },
+  }
+  const normalized = normalizeData(payload)
+  assert.equal(normalized.tasks[0].repeat, 'weekdays')
+  assert.deepEqual(normalized.tasks[0].weekdays, [1, 3, 5])
+  assert.equal(normalized.tasks[0].cue, '换好跑鞋')
+  assert.equal(normalized.tasks[1].repeat, 'weekly_target')
+  assert.equal(normalized.tasks[1].weeklyTarget, 4)
+  assert.equal(normalized.checkIns[0].status, 'skipped')
+  assert.equal(normalized.checkIns[0].note, '下雨休整')
+  assert.deepEqual(normalized.diaries[0].tags, ['阅读', '晚安'])
+  assert.deepEqual(normalized.notes[0].tags, ['生活'])
+  assert.equal(normalized.focusSessions?.[0].mode, 'flowtime')
+  assert.equal(normalized.focusSessions?.[0].reflection, '状态很好')
+  assert.equal(normalized.waterLogs?.['2026-11-08'], 12)
+  assert.equal(normalized.settings.showFiveDayStrip, true)
+})
+
+test('commitImportTransactional writes main storage before snapshot so QuotaExceededError never corrupts existing snapshot', async () => {
+  const prev = createSeedData()
+  const next = { ...createSeedData(), notes: [] }
+
+  // 1. 主存储写入失败时，绝不覆盖或产生孤儿快照
+  const storeFail = installMockLocalStorage({ maxSetLength: 100 })
+  storeFail.set(PRE_IMPORT_SNAPSHOT_KEY, 'EXISTING_VALID_SNAPSHOT')
+  await assert.rejects(() => commitImportTransactional(prev, next), /存储空间不足/)
+  assert.equal(storeFail.get(PRE_IMPORT_SNAPSHOT_KEY), 'EXISTING_VALID_SNAPSHOT')
+
+  // 2. 主存储写入成功后，自动写入导入前快照
+  const storeOk = installMockLocalStorage()
+  const result = await commitImportTransactional(prev, next)
+  assert.equal(result.saved, true)
+  assert.equal(result.snapshot.ok, true)
+  assert.ok(storeOk.has(STORAGE_KEY))
+  assert.ok(storeOk.has(PRE_IMPORT_SNAPSHOT_KEY))
+  const restored = loadPreImportSnapshot()
+  assert.equal(restored?.notes.length, prev.notes.length)
 })

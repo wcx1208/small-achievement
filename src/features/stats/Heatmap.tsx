@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useCallback, useMemo } from 'react'
 import * as echarts from 'echarts/core'
 import { CalendarComponent, TooltipComponent, VisualMapComponent } from 'echarts/components'
 import { HeatmapChart } from 'echarts/charts'
@@ -6,13 +6,21 @@ import { CanvasRenderer } from 'echarts/renderers'
 import type { EChartsCoreOption } from 'echarts/core'
 import type { CheckIn } from '../../data/types'
 import { countsByDay } from '../../lib/stats'
-import { lastNDays } from '../../lib/date'
+import { isValidDateKey, lastNDays } from '../../lib/date'
 import { useChart, useIsDark } from './useChart'
 
 echarts.use([CalendarComponent, TooltipComponent, VisualMapComponent, HeatmapChart, CanvasRenderer])
 
-/** 近 90 天打卡热力图：深浅色自适应，空格子与热力色阶在深浅色下均协调清晰 */
-export function Heatmap({ checkIns, today }: { checkIns: CheckIn[]; today: string }) {
+/** 近 90 天交互式打卡热力图：点击任意日期格子即可打开当日快照抽屉 */
+export function Heatmap({
+  checkIns,
+  today,
+  onSelectDate,
+}: {
+  checkIns: CheckIn[]
+  today: string
+  onSelectDate?: (date: string) => void
+}) {
   const isDark = useIsDark()
 
   const option = useMemo<EChartsCoreOption>(() => {
@@ -21,18 +29,18 @@ export function Heatmap({ checkIns, today }: { checkIns: CheckIn[]; today: strin
     const data = days.map((d) => [d, counts[d] ?? 0])
     const max = Math.max(1, ...data.map((x) => x[1] as number))
 
-    const emptyCellColor = isDark ? 'rgba(51, 65, 85, 0.55)' : '#FFF3E6'
-    const labelColor = isDark ? '#cbd5e1' : '#64748b'
+    const labelColor = isDark ? '#98989F' : '#6E6E73'
     const rangeColors = isDark
-      ? ['rgba(51, 65, 85, 0.55)', '#7c2d12', '#c2410c', '#ea580c', '#fb923c']
-      : ['#FFF3E6', '#FFD8B0', '#FFB36B', '#F97316', '#EA580C']
+      ? ['rgba(255, 255, 255, 0.08)', '#5C2D1B', '#9A3D1C', '#D95724', '#FF8A4C']
+      : ['#ECE8E1', '#FFD8BF', '#FFAD7A', '#FF7E42', '#EA580C']
 
     return {
       tooltip: {
-        backgroundColor: isDark ? 'rgba(15, 23, 42, 0.95)' : 'rgba(255, 255, 255, 0.96)',
-        borderColor: isDark ? '#334155' : '#fed7aa',
-        textStyle: { color: isDark ? '#f1f5f9' : '#1e293b', fontSize: 12 },
-        formatter: (p: { value: [string, number] }) => `${p.value[0]} · 打卡 ${p.value[1]} 次`,
+        backgroundColor: isDark ? 'rgba(24, 26, 34, 0.96)' : 'rgba(255, 255, 255, 0.97)',
+        borderColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(15,23,42,0.08)',
+        textStyle: { color: isDark ? '#F5F5F7' : '#1C1C1E', fontSize: 12 },
+        formatter: (p: { value: [string, number] }) =>
+          `${p.value[0]} · 打卡 ${p.value[1]} 次${onSelectDate ? '<br/><span style="opacity:0.65">点按查看当日详情</span>' : ''}`,
       },
       visualMap: {
         show: false,
@@ -42,9 +50,9 @@ export function Heatmap({ checkIns, today }: { checkIns: CheckIn[]; today: strin
       },
       calendar: {
         range: [days[0], today],
-        cellSize: [13, 13],
+        cellSize: [14, 14],
         orient: 'horizontal',
-        itemStyle: { color: emptyCellColor, borderWidth: 3, borderColor: 'transparent' },
+        itemStyle: { color: 'transparent', borderWidth: 3, borderColor: 'transparent' },
         dayLabel: {
           firstDay: 1,
           nameMap: ['日', '一', '二', '三', '四', '五', '六'],
@@ -54,21 +62,31 @@ export function Heatmap({ checkIns, today }: { checkIns: CheckIn[]; today: strin
         monthLabel: { color: labelColor, fontSize: 11, nameMap: 'cn' },
         yearLabel: { show: false },
         splitLine: { show: false },
-        left: 28,
+        left: 26,
         top: 24,
-        right: 6,
+        right: 8,
       },
       series: [
         {
           type: 'heatmap',
           coordinateSystem: 'calendar',
           data,
-          itemStyle: { borderRadius: 3 },
+          cursor: onSelectDate ? 'pointer' : 'default',
+          itemStyle: { borderRadius: 4 },
         },
       ],
     }
-  }, [checkIns, today, isDark])
+  }, [checkIns, today, isDark, onSelectDate])
 
-  const ref = useChart(option)
+  const handleClick = useCallback(
+    (params: { value?: unknown }) => {
+      if (!onSelectDate || !Array.isArray(params.value)) return
+      const ds = params.value[0]
+      if (isValidDateKey(ds)) onSelectDate(ds)
+    },
+    [onSelectDate],
+  )
+
+  const ref = useChart(option, handleClick)
   return <div ref={ref} className="h-44 w-full" />
 }
