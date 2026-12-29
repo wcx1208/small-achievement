@@ -299,12 +299,12 @@ function Shell() {
             <p className="text-[15px] font-semibold">数据保护提醒</p>
             <p className="mt-1 text-xs leading-relaxed">{ctx.storageWarning}</p>
             <div className="mt-3 flex gap-2">
-              {ctx.corruptRaw && (
+              {ctx.downloadRaw !== null && (
                 <button
                   type="button"
                   className="min-h-[40px] rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white"
                   onClick={() => {
-                    const url = URL.createObjectURL(new Blob([ctx.corruptRaw!], { type: 'application/json' }))
+                    const url = URL.createObjectURL(new Blob([ctx.downloadRaw!], { type: 'application/json' }))
                     const a = document.createElement('a')
                     a.href = url
                     a.download = `xiaochengjiu-raw-${Date.now()}.json`
@@ -315,13 +315,13 @@ function Shell() {
                   下载原始数据
                 </button>
               )}
-              <button
+              {!ctx.readOnly && <button
                 type="button"
                 className="btn-secondary min-h-[40px]! rounded-xl! px-3.5! text-xs!"
                 onClick={ctx.dismissStorageWarning}
               >
                 知道了
-              </button>
+              </button>}
             </div>
           </section>
         )}

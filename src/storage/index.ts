@@ -566,22 +566,43 @@ function makeSnapshot(data: AppData, strip: boolean): StoredPreImportSnapshot {
     : { meta: baseMeta, data }
 }
 
-export function withWriteLock<T>(work: () => T): Promise<Awaited<T>> {
+export const READ_ONLY_WARNING = '无法锁定本地记录，已进入只读模式。可在「我的」导出备份，重新打开后再试。'
+
+export async function withWriteLock<T>(work: () => T): Promise<Awaited<T>> {
   const locks = globalThis.navigator?.locks
-  if (locks) return locks.request(STORAGE_KEY, work) as Promise<Awaited<T>>
-  // 老 WebView 仍执行同步版本比对。无 Web Locks 时用同源读写事务串行化。
-  if (typeof indexedDB === 'undefined') return Promise.resolve().then(work) as Promise<Awaited<T>>
-  return new Promise((resolve, reject) => {
+  if (locks?.request) return locks.request(STORAGE_KEY, work) as Promise<Awaited<T>>
+  // 只有缺少 Web Locks 时才选用 IDB。锁请求或业务回调失败都不能换锁重试。
+  if (!globalThis.indexedDB) throw new Error(READ_ONLY_WARNING)
+  return new Promise<Awaited<T>>((resolve, reject) => {
     const open = indexedDB.open('xiaochengjiu-writes', 1)
-    open.onupgradeneeded = () => open.result.createObjectStore('mutex')
-    open.onerror = () => reject(open.error)
+    // 阻塞解除时可能迟到一个成功事件，已拒绝的请求绝不能再执行回调。
+    let expired = false
+    const fail = () => {
+      expired = true
+      clearTimeout(timer)
+      reject(new Error(READ_ONLY_WARNING))
+    }
+    const timer = setTimeout(fail, 5000)
+    open.onblocked = open.onerror = fail
+    open.onupgradeneeded = () => {
+      if (expired) open.transaction?.abort()
+      else open.result.createObjectStore('mutex')
+    }
     open.onsuccess = () => {
       const db = open.result
-      const tx = db.transaction('mutex', 'readwrite')
-      db.close()
-      tx.onabort = () => reject(tx.error)
-      tx.objectStore('mutex').get(0).onsuccess = () => {
-        try { resolve(work() as Awaited<T>) } catch (error) { reject(error) }
+      try {
+        if (expired) return
+        const tx = db.transaction('mutex', 'readwrite')
+        tx.onabort = fail
+        tx.objectStore('mutex').get(0).onsuccess = () => {
+          if (expired) return
+          clearTimeout(timer)
+          try { resolve(work() as Awaited<T>) } catch (error) { reject(error) }
+        }
+      } catch {
+        fail()
+      } finally {
+        db.close()
       }
     }
   })
@@ -935,9 +956,9 @@ function addDaysSafe(ds: string, offset: number): string {
   return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`
 }
 
-function corruptResult(raw: string): LoadResult {
+function corruptResult(raw: string, readOnly: boolean): LoadResult {
   try {
-    localStorage.setItem(CORRUPT_KEY, raw)
+    if (!readOnly) localStorage.setItem(CORRUPT_KEY, raw)
   } catch {
     /* 配额不足时仍把原文返回给当前会话，至少允许用户立刻下载 */
   }
@@ -948,8 +969,9 @@ function corruptResult(raw: string): LoadResult {
   }
 }
 
-export function loadData(rawText = localStorage.getItem(STORAGE_KEY)): LoadResult {
+export function loadData(rawText = localStorage.getItem(STORAGE_KEY), readOnly = false): LoadResult {
   if (rawText === null) {
+    if (readOnly) return { data: emptyData() }
     const fresh = createSeedData()
     try {
       writeData(fresh, null)
@@ -963,16 +985,16 @@ export function loadData(rawText = localStorage.getItem(STORAGE_KEY)): LoadResul
   try {
     parsed = JSON.parse(rawText)
   } catch {
-    return corruptResult(rawText)
+    return corruptResult(rawText, readOnly)
   }
-  if (!isRecord(parsed)) return corruptResult(rawText)
+  if (!isRecord(parsed)) return corruptResult(rawText, readOnly)
 
   try {
     const data = normalizeData(parsed)
-    if (rawRecordCount(parsed) > 0 && recordCount(data) === 0) return corruptResult(rawText)
+    if (rawRecordCount(parsed) > 0 && recordCount(data) === 0) return corruptResult(rawText, readOnly)
     return { data }
   } catch {
-    return corruptResult(rawText)
+    return corruptResult(rawText, readOnly)
   }
 }
 

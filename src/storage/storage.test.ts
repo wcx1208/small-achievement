@@ -346,3 +346,53 @@ test('two tabs with one baseline cannot overwrite each other or lose the inline 
   assert.throws(() => writeData(seed, raw, 'import', seed), /其他页面/)
   assert.ok(!store.has(PRE_IMPORT_SNAPSHOT_KEY))
 })
+
+async function withoutLocks(database: unknown, run: () => Promise<void>) {
+  const nav = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const idb = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB')
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {} })
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: database })
+  try {
+    await run()
+  } finally {
+    if (nav) Object.defineProperty(globalThis, 'navigator', nav)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+    if (idb) Object.defineProperty(globalThis, 'indexedDB', idb)
+    else Reflect.deleteProperty(globalThis, 'indexedDB')
+  }
+}
+
+test('missing locks and IndexedDB never run a write or seed a blank origin', async () => {
+  const store = installMockLocalStorage()
+  await withoutLocks(undefined, async () => {
+    await assert.rejects(withWriteLock(() => loadData()), /只读/)
+    assert.equal(store.size, 0)
+  })
+})
+
+test('read-only load preserves exportable records and never writes seeds or corrupt copies', () => {
+  const store = installMockLocalStorage()
+  assert.deepEqual(loadData(null, true).data, emptyData())
+  assert.equal(loadData('{broken', true).corruptRaw, '{broken')
+  const raw = JSON.stringify(createSeedData())
+  store.set(STORAGE_KEY, raw)
+  assert.deepEqual(loadData(raw, true).data, normalizeBackup(JSON.parse(raw)))
+  assert.deepEqual([...store], [[STORAGE_KEY, raw]])
+})
+
+test('blocked IndexedDB rejects and closes a late connection without executing work', async () => {
+  let writes = 0
+  let closed = false
+  const request = {
+    result: { close: () => { closed = true } },
+    onblocked: () => {}, onsuccess: () => {},
+  }
+  await withoutLocks({ open: () => request }, async () => {
+    const pending = withWriteLock(() => ++writes)
+    request.onblocked()
+    await assert.rejects(pending, /只读/)
+    request.onsuccess()
+    assert.ok(closed)
+    assert.equal(writes, 0)
+  })
+})

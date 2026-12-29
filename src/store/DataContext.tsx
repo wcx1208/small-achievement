@@ -72,14 +72,15 @@ function emitGlobalEvent(name: string, detail?: unknown) {
 
 interface DataContextValue {
   ready: boolean
+  readOnly: boolean
   data: AppData
   today: string
   /** 当前在「今日页」选中的查看/补卡日期（默认 today） */
   selectedDate: string
   setSelectedDate: (date: string) => void
-  /** 启动时数据损坏或存储失败的一次性提示 */
+  /** 只读时常驻提醒，并保留未经清洗的下载内容 */
   storageWarning: string | null
-  corruptRaw: string | null
+  downloadRaw: string | null
   dismissStorageWarning: () => void
   /** 轻量级状态提示通知（替代原生 alert） */
   notice: string | null
@@ -144,7 +145,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const [selectedDate, setSelectedDateState] = useState(initialDay)
   const [badgeQueue, setBadgeQueue] = useState<BadgeDef[]>([])
   const [storageWarning, setStorageWarning] = useState<string | null>(null)
-  const [corruptRaw, setCorruptRaw] = useState<string | null>(null)
+  const [downloadRaw, setDownloadRaw] = useState<string | null>(null)
   const [preImportSnapshotMeta, setPreImportSnapshotMeta] = useState<PreImportSnapshotMeta | null>(
     () => storage.getPreImportSnapshotMeta(),
   )
@@ -155,6 +156,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const todayRef = useRef<string>(initialDay)
   const selectedDateRef = useRef<string>(initialDay)
   const revision = useRef<string | null>(null)
+  const readOnly = useRef(false)
   const externalChange = useRef(0)
   const saveChain = useRef<Promise<void>>(Promise.resolve())
 
@@ -204,14 +206,14 @@ export function DataProvider({ children }: { children: ReactNode }) {
     const load = () => {
       try {
         const raw = localStorage.getItem(storage.STORAGE_KEY)
-        if (cancelled || (dataRef.current && raw === revision.current)) return
-        const result = storage.loadData(raw)
+        if (cancelled || (!readOnly.current && dataRef.current && raw === revision.current)) return
+        const result = storage.loadData(raw, readOnly.current)
         if (dataRef.current) {
           externalChange.current++
           setBadgeQueue([])
           emitGlobalEvent('xcj:external-change')
         }
-        revision.current = localStorage.getItem(storage.STORAGE_KEY)
+        revision.current = readOnly.current ? raw : localStorage.getItem(storage.STORAGE_KEY)
         if (cancelled) return
         const missingBadges = evaluateBadges(result.data)
         const hydrated = missingBadges.length
@@ -225,10 +227,13 @@ export function DataProvider({ children }: { children: ReactNode }) {
           : result.data
         dataRef.current = hydrated
         setData(hydrated)
-        setStorageWarning(result.warning ?? null)
-        setCorruptRaw(result.corruptRaw ?? null)
+        const warning = result.corruptRaw !== undefined
+          ? '只读模式下无法解析原记录，请先下载原始数据。'
+          : storage.READ_ONLY_WARNING
+        setStorageWarning(readOnly.current ? warning : result.warning ?? null)
+        setDownloadRaw(readOnly.current ? raw : result.corruptRaw ?? null)
         setPreImportSnapshotMeta(storage.getPreImportSnapshotMeta())
-        void syncWidget(hydrated)
+        if (!readOnly.current) void syncWidget(hydrated)
       } catch (error) {
         if (cancelled) return
         const fallback = storage.emptyData()
@@ -238,10 +243,12 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
     }
     const refresh = () => {
+      if (readOnly.current) return load()
       void storage.withWriteLock(load).catch(() => {
         if (cancelled) return
-        setData(current => current ?? storage.emptyData())
-        setStorageWarning('无法锁定本地记录，请重新打开应用。')
+        readOnly.current = true
+        window.clearTimeout(widgetSyncTimer.current)
+        load()
       })
     }
     const onStorage = (event: StorageEvent) => {
@@ -306,7 +313,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
   // 跨天/回前台时，小组件即使没有新操作也要从“昨天”切到今天。
   useEffect(() => {
-    if (dataRef.current) void syncWidget(dataRef.current, today)
+    if (!readOnly.current && dataRef.current) void syncWidget(dataRef.current, today)
   }, [today])
 
   /** 统一提交入口：串行写入，避免连续点击时后一次覆盖前一次；返回 null 表示业务校验未通过不落库 */
@@ -317,9 +324,14 @@ export function DataProvider({ children }: { children: ReactNode }) {
       mode: storage.WriteMode = 'edit',
       activeRaw?: string,
     ): Promise<boolean> => {
+      if (readOnly.current) {
+        notify(storage.READ_ONLY_WARNING)
+        return false
+      }
       const seen = externalChange.current
       let succeeded = false
       const run = () => storage.withWriteLock(() => {
+        if (readOnly.current) throw new Error(storage.READ_ONLY_WARNING)
         const current = dataRef.current
         if (!current) return
         // 另一个标签已结算、暂停或取消时，旧计时器只需同步，无需弹出写冲突。
@@ -816,12 +828,13 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const value: DataContextValue | null = data
     ? {
         ready: true,
+        readOnly: readOnly.current,
         data,
         today,
         selectedDate,
         setSelectedDate,
         storageWarning,
-        corruptRaw,
+        downloadRaw,
         dismissStorageWarning,
         notice,
         notify,

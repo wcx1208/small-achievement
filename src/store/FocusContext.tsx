@@ -132,7 +132,7 @@ export function FocusProvider({ children }: { children: ReactNode }) {
   const settledRef = useRef(false)
   const rawRef = useRef<string | null>(null)
   const epoch = useRef('')
-  const ready = ctx?.ready
+  const ready = ctx?.ready && !ctx.readOnly
   const notify = ctx?.notify
   const retryAt = useRef(0)
 
@@ -207,6 +207,10 @@ export function FocusProvider({ children }: { children: ReactNode }) {
 
   // 仅允许修改自己看到的那一版会话，落盘失败时保留原有状态。
   const change = useCallback(async (prior: PersistedFocus | null, next: PersistedFocus | null) => {
+    if (!ready) {
+      notify?.('只读模式下无法更改专注计时。')
+      return false
+    }
     const expected = rawRef.current
     try {
       const ok = await withWriteLock(() => {
@@ -225,7 +229,7 @@ export function FocusProvider({ children }: { children: ReactNode }) {
       notify?.('计时状态保存失败，请检查本地存储后重试。')
       return false
     }
-  }, [install, notify, refresh])
+  }, [install, notify, ready, refresh])
 
   useEffect(() => {
     if (!ready) return
