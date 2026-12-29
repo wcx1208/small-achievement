@@ -906,7 +906,7 @@ export function TaskList({ onChecked, onStartFocus }: TaskListProps) {
           : null)}
 
       {/* iOS 任务操作抽屉：专注 / 今日休整 / 排序 / 编辑 / 归档 / 删除 */}
-      <Modal open={!!menuTask} onClose={closeMenu} closeOnBackdrop={!editing}>
+      <Modal label="任务操作" open={!!menuTask} onClose={closeMenu} closeOnBackdrop={!editing}>
         {menuTask && !editing && (
           <>
             <p className="text-center text-[17px] font-bold text-[var(--text-primary)]">{menuTask.title}</p>

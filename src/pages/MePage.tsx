@@ -123,6 +123,14 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
   const [confirmAction, setConfirmAction] = useState<'seed' | 'empty' | 'rollback' | null>(null)
   const [confirmTaskDeleteId, setConfirmTaskDeleteId] = useState<string | null>(null)
   const [shareFallbackText, setShareFallbackText] = useState<string | null>(null)
+  useEffect(() => {
+    const cancelStale = () => {
+      setPendingImport(null)
+      setConfirmAction(null)
+    }
+    window.addEventListener('xcj:external-change', cancelStale)
+    return () => window.removeEventListener('xcj:external-change', cancelStale)
+  }, [])
   const [pendingImport, setPendingImport] = useState<AppData | null>(null)
   const [importing, setImporting] = useState(false)
   const [restoringSnapshot, setRestoringSnapshot] = useState(false)
@@ -1194,7 +1202,7 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
       </p>
 
       {/* 今日成就日签弹窗 */}
-      <Modal open={posterOpen} onClose={() => setPosterOpen(false)}>
+      <Modal label="分享海报" open={posterOpen} onClose={() => setPosterOpen(false)}>
         <div className="relative overflow-hidden rounded-[24px] bg-gradient-to-br from-[#FF7A3D] via-[#F96B2B] to-[#E24E2A] p-5 text-white shadow-xl">
           <div className="flex items-start justify-between border-b border-white/22 pb-3.5">
             <div>
@@ -1260,6 +1268,7 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
 
       {/* 导入备份前对比确认弹窗 */}
       <Modal
+        label="确认导入备份数据"
         open={pendingImport !== null}
         onClose={() => {
           if (!importing) setPendingImport(null)
@@ -1288,7 +1297,7 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
             </div>
             <p className="mt-3 flex items-center gap-2 rounded-2xl bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
               <ShieldCheckIcon size={16} className="shrink-0" />
-              <span>主数据写入成功后会自动留存一份安全快照，随时可一键回退。</span>
+              <span>导入时同步保存回退快照。空间不足时快照可能省略自定义图片，记录无法完整保存则取消导入。</span>
             </p>
             <div className="mt-4 flex gap-2.5">
               <button

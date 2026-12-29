@@ -30,7 +30,7 @@ import { uid } from '../lib/uid'
 export const STORAGE_KEY = 'xiaochengjiu/data/v1'
 export const PRE_IMPORT_SNAPSHOT_KEY = 'xiaochengjiu/data/pre-import-snapshot'
 const CORRUPT_KEY = 'xiaochengjiu/data/corrupt'
-const FOCUS_ACTIVE_KEY = 'xiaochengjiu/focus/active'
+export const FOCUS_ACTIVE_KEY = 'xiaochengjiu/focus/active'
 const DATA_VERSION = 1
 const MAX_WALLPAPER_DATA_URL = 1_200_000
 export const MAX_ICON_DATA_URL = 800_000
@@ -378,8 +378,9 @@ export function normalizeData(value: unknown): AppData {
   if (Array.isArray(raw.focusSessions)) {
     for (const item of raw.focusSessions) {
       if (!isRecord(item) || !isValidDateKey(item.date)) continue
-      const minutes = Math.min(240, Math.max(1, Math.round(Number(item.minutes) || 0)))
-      if (!minutes) continue
+      const duration = Number(item.minutes)
+      if (!Number.isFinite(duration) || duration <= 0) continue
+      const minutes = Math.min(240, Math.max(1, Math.round(duration)))
       const id = asId(item.id)
       if (focusIds.has(id)) continue
       focusIds.add(id)
@@ -519,6 +520,10 @@ export function normalizeBackup(value: unknown): AppData {
   if (!Array.isArray(payload.tasks) || !Array.isArray(payload.checkIns)) {
     throw new Error('备份文件缺少任务或打卡数据，请检查文件是否完整')
   }
+  for (const key of ['diaries', 'notes', 'moodLogs', 'badges', 'focusSessions']) {
+    if (hasOwnField(payload, key) && !Array.isArray(payload[key])) throw new Error('备份记录结构不完整，已取消导入')
+  }
+  if (hasOwnField(payload, 'waterLogs') && !isRecord(payload.waterLogs)) throw new Error('饮水记录格式异常，已取消导入')
   validateBackupBeforeNormalize(payload)
   const normalized = normalizeData(payload)
   if (rawRecordCount(payload) > 0 && recordCount(normalized) === 0) {
@@ -545,12 +550,8 @@ function stripSnapshotMedia(data: AppData): AppData {
   }
 }
 
-/** 导入覆盖后保存导入前安全快照；若含媒体超过 800KB 或写入触发配额异常，自动剥离壁纸与图标后重试 */
-export function savePreImportSnapshot(data: AppData): {
-  ok: boolean
-  meta: PreImportSnapshotMeta | null
-  strippedMedia: boolean
-} {
+// 主数据仍保持 v1 顶层结构。私有快照随主数据单键替换，不进入 AppData 或常规导出。
+function makeSnapshot(data: AppData, strip: boolean): StoredPreImportSnapshot {
   const baseMeta: PreImportSnapshotMeta = {
     savedAt: Date.now(),
     tasksCount: data.tasks.length,
@@ -560,58 +561,106 @@ export function savePreImportSnapshot(data: AppData): {
     notesCount: data.notes.length,
     focusCount: data.focusSessions?.length ?? 0,
   }
-  const canStrip = hasEmbeddedMedia(data)
-  const fullPayload: StoredPreImportSnapshot = { meta: baseMeta, data }
-  const fullSerialized = JSON.stringify(fullPayload)
+  return strip
+    ? { meta: { ...baseMeta, strippedMedia: true }, data: stripSnapshotMedia(data) }
+    : { meta: baseMeta, data }
+}
 
-  if (!canStrip || estimateBytes(fullSerialized) <= SNAPSHOT_STRIP_THRESHOLD_BYTES) {
-    try {
-      localStorage.setItem(PRE_IMPORT_SNAPSHOT_KEY, fullSerialized)
-      return { ok: true, meta: baseMeta, strippedMedia: false }
-    } catch {
-      if (!canStrip) {
-        return { ok: false, meta: null, strippedMedia: false }
+export function withWriteLock<T>(work: () => T): Promise<Awaited<T>> {
+  const locks = globalThis.navigator?.locks
+  if (locks) return locks.request(STORAGE_KEY, work) as Promise<Awaited<T>>
+  // 老 WebView 仍执行同步版本比对。无 Web Locks 时用同源读写事务串行化。
+  if (typeof indexedDB === 'undefined') return Promise.resolve().then(work) as Promise<Awaited<T>>
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('xiaochengjiu-writes', 1)
+    open.onupgradeneeded = () => open.result.createObjectStore('mutex')
+    open.onerror = () => reject(open.error)
+    open.onsuccess = () => {
+      const db = open.result
+      const tx = db.transaction('mutex', 'readwrite')
+      db.close()
+      tx.onabort = () => reject(tx.error)
+      tx.objectStore('mutex').get(0).onsuccess = () => {
+        try { resolve(work() as Awaited<T>) } catch (error) { reject(error) }
       }
     }
-  }
+  })
+}
 
-  const strippedMeta: PreImportSnapshotMeta = { ...baseMeta, strippedMedia: true }
-  const strippedPayload: StoredPreImportSnapshot = {
-    meta: strippedMeta,
-    data: stripSnapshotMedia(data),
-  }
-  try {
-    localStorage.setItem(PRE_IMPORT_SNAPSHOT_KEY, JSON.stringify(strippedPayload))
-    return { ok: true, meta: strippedMeta, strippedMedia: true }
-  } catch {
-    return { ok: false, meta: null, strippedMedia: false }
+export function assertCurrent(expected: string | null) {
+  if (localStorage.getItem(STORAGE_KEY) !== expected) {
+    throw new Error('其他页面已更新记录，本次操作未保存。请核对最新内容后重试。')
   }
 }
 
-/**
- * 事务化导入写入（修复 P1 #12）：
- * 先将新数据落盘到主存储，避免提前写快照挤占配额导致主数据写入 QuotaExceededError；
- * 若主数据保存失败，原有主数据与原有快照纹丝不动；主数据成功后再将内存中的 previous 写入安全快照。
- */
-export async function commitImportTransactional(
-  previous: AppData,
-  next: AppData,
-): Promise<{
-  saved: boolean
-  snapshot: { ok: boolean; meta: PreImportSnapshotMeta | null; strippedMedia: boolean }
-}> {
-  await saveData(next)
-  const snapshot = savePreImportSnapshot(previous)
-  return { saved: true, snapshot }
+function extras(raw: string | null) {
+  const value = raw && JSON.parse(raw)
+  return {
+    _epoch: typeof value?._epoch === 'string' ? value._epoch : undefined,
+    _snapshot: value?._snapshot as StoredPreImportSnapshot | null | undefined,
+  }
+}
+
+export function dataEpoch(raw: string | null) {
+  return extras(raw)._epoch ?? ''
+}
+
+export type WriteMode = 'edit' | 'import' | 'restore' | 'reset'
+
+// 必须在 withWriteLock 内同步完成比对、变更和写入。null 表示已消费，undefined 才读取旧版独立快照。
+export function writeData(next: AppData, expected: string | null, mode: WriteMode = 'edit', previous?: AppData) {
+  assertCurrent(expected)
+  let fields: ReturnType<typeof extras>
+  try { fields = extras(expected) } catch {
+    if (mode !== 'reset') throw new Error('原记录损坏，请先下载原始备份再重置。')
+    fields = { _epoch: undefined, _snapshot: undefined }
+  }
+  if (mode !== 'edit') fields._epoch = uid()
+  if (mode === 'restore') fields._snapshot = null
+  const importing = mode === 'import'
+  if (importing && !previous) throw new Error('缺少导入前数据')
+  const canStrip = importing && previous && hasEmbeddedMedia(previous)
+  if (importing && previous) {
+    fields._snapshot = makeSnapshot(previous, false)
+    if (canStrip && estimateBytes(JSON.stringify(fields._snapshot)) > SNAPSHOT_STRIP_THRESHOLD_BYTES) {
+      fields._snapshot = makeSnapshot(previous, true)
+    }
+  }
+  const save = () => {
+    const raw = JSON.stringify({ ...next, ...fields })
+    localStorage.setItem(STORAGE_KEY, raw)
+    return raw
+  }
+  let raw: string
+  try {
+    try { raw = save() } catch (error) {
+      if (!canStrip || !previous || fields._snapshot?.meta.strippedMedia) throw error
+      fields._snapshot = makeSnapshot(previous, true)
+      raw = save()
+    }
+  } catch {
+    throw new Error('本地存储空间不足或不可用，保存失败。原记录和快照均未更改。')
+  }
+  if (importing || mode === 'restore') {
+    try { localStorage.removeItem(PRE_IMPORT_SNAPSHOT_KEY) } catch { /* 新字段已屏蔽旧快照 */ }
+  }
+  if (mode !== 'edit') {
+    try { localStorage.removeItem(FOCUS_ACTIVE_KEY) } catch { /* 旧计时会被 epoch 拦截 */ }
+  }
+  return raw
 }
 
 function readStoredSnapshot(): StoredPreImportSnapshot | null {
-  const raw = safeGetItem(PRE_IMPORT_SNAPSHOT_KEY)
-  if (!raw) return null
   try {
-    const parsed = JSON.parse(raw) as unknown
+    const embedded = extras(localStorage.getItem(STORAGE_KEY))._snapshot
+    const parsed: unknown = embedded === undefined
+      ? JSON.parse(localStorage.getItem(PRE_IMPORT_SNAPSHOT_KEY) ?? 'null')
+      : embedded
     if (!isRecord(parsed) || !isRecord(parsed.meta) || !isRecord(parsed.data)) return null
     if (!isFinitePositiveNumber(parsed.meta.savedAt)) return null
+    for (const field of ['tasksCount', 'checkInsCount']) {
+      if (!Number.isSafeInteger(parsed.meta[field]) || Number(parsed.meta[field]) < 0) return null
+    }
     const meta: PreImportSnapshotMeta = {
       savedAt: parsed.meta.savedAt,
       tasksCount: typeof parsed.meta.tasksCount === 'number' && Number.isFinite(parsed.meta.tasksCount) ? Math.max(0, Math.round(parsed.meta.tasksCount)) : 0,
@@ -622,10 +671,11 @@ function readStoredSnapshot(): StoredPreImportSnapshot | null {
       focusCount: typeof parsed.meta.focusCount === 'number' && Number.isFinite(parsed.meta.focusCount) ? Math.max(0, Math.round(parsed.meta.focusCount)) : 0,
       ...(parsed.meta.strippedMedia === true ? { strippedMedia: true } : {}),
     }
-    return {
-      meta,
-      data: normalizeData(parsed.data),
-    }
+    const data = normalizeBackup(parsed.data)
+    if (data.tasks.length !== meta.tasksCount || data.checkIns.length !== meta.checkInsCount ||
+        data.diaries.length !== meta.diariesCount || data.notes.length !== meta.notesCount ||
+        data.moodLogs.length !== meta.moodLogsCount || (data.focusSessions?.length ?? 0) !== meta.focusCount) return null
+    return { meta, data }
   } catch {
     return null
   }
@@ -639,14 +689,6 @@ export function loadPreImportSnapshot(): AppData | null {
   return readStoredSnapshot()?.data ?? null
 }
 
-export function clearPreImportSnapshot(): void {
-  try {
-    localStorage.removeItem(PRE_IMPORT_SNAPSHOT_KEY)
-  } catch {
-    /* ignore */
-  }
-}
-
 /** 估算本地存储各部分占用字节（按 UTF-16 2 bytes/char 计算，与 5MB 本地配额对齐） */
 export function getStorageUsage(): StorageUsageInfo {
   const rawMain = safeGetItem(STORAGE_KEY) ?? ''
@@ -655,7 +697,7 @@ export function getStorageUsage(): StorageUsageInfo {
   const rawFocus = safeGetItem(FOCUS_ACTIVE_KEY) ?? ''
 
   const mainBytes = estimateBytes(rawMain)
-  const snapshotBytes = estimateBytes(rawSnapshot)
+  let snapshotBytes = estimateBytes(rawSnapshot)
   const corruptBytes = estimateBytes(rawCorrupt)
   const focusBytes = estimateBytes(rawFocus)
   const usedBytes = mainBytes + snapshotBytes + corruptBytes + focusBytes
@@ -666,6 +708,7 @@ export function getStorageUsage(): StorageUsageInfo {
     try {
       const parsed = JSON.parse(rawMain) as unknown
       if (isRecord(parsed) && isRecord(parsed.settings)) {
+        if (isRecord(parsed._snapshot)) snapshotBytes += estimateBytes(JSON.stringify(parsed._snapshot))
         const wp = parsed.settings.wallpaper
         if (isRecord(wp) && wp.type === 'image' && typeof wp.value === 'string') {
           wallpaperBytes = Math.min(mainBytes, estimateBytes(wp.value))
@@ -679,7 +722,7 @@ export function getStorageUsage(): StorageUsageInfo {
     }
   }
 
-  const recordsBytes = Math.max(0, mainBytes - wallpaperBytes - iconBytes) + corruptBytes + focusBytes
+  const recordsBytes = usedBytes - snapshotBytes - wallpaperBytes - iconBytes
   const percent = Math.min(100, Math.round((usedBytes / QUOTA_BYTES) * 100))
 
   return {
@@ -905,12 +948,11 @@ function corruptResult(raw: string): LoadResult {
   }
 }
 
-export async function loadData(): Promise<LoadResult> {
-  const rawText = localStorage.getItem(STORAGE_KEY)
+export function loadData(rawText = localStorage.getItem(STORAGE_KEY)): LoadResult {
   if (rawText === null) {
     const fresh = createSeedData()
     try {
-      await saveData(fresh)
+      writeData(fresh, null)
       return { data: fresh }
     } catch (error) {
       return { data: fresh, warning: (error as Error).message }
@@ -931,14 +973,6 @@ export async function loadData(): Promise<LoadResult> {
     return { data }
   } catch {
     return corruptResult(rawText)
-  }
-}
-
-export async function saveData(data: AppData): Promise<void> {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
-  } catch {
-    throw new Error('本地存储空间不足，保存失败。请先导出备份，或换一张体积更小的壁纸。')
   }
 }
 

@@ -530,7 +530,7 @@ export function TodayPage({
       />
 
       {/* 温和「今日收官 (Evening Wrap)」晚间总结仪式弹窗 */}
-      <Modal open={wrapOpen} onClose={() => setWrapOpen(false)}>
+      <Modal label="今日收官" open={wrapOpen} onClose={() => setWrapOpen(false)}>
         <div className="text-center">
           <span className="mx-auto grid h-11 w-11 place-items-center rounded-2xl bg-orange-500/12 text-[var(--accent-primary)]">
             <SunriseIcon size={22} />

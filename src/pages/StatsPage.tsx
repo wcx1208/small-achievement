@@ -514,7 +514,7 @@ export function StatsPage({
       )}
 
       {/* 交互式「当日快照」抽屉（点击热力图或柱状图任意一天弹出） */}
-      <Modal open={snapshot !== null} onClose={() => setSelectedDay(null)}>
+      <Modal label="当日记录" open={snapshot !== null} onClose={() => setSelectedDay(null)}>
         {snapshot && (
           <div>
             <div className="flex items-center justify-between gap-2">
@@ -641,7 +641,7 @@ export function StatsPage({
       </Modal>
 
       {/* 「本周小成就」高清 PNG 海报预览与导出弹窗 */}
-      <Modal open={posterUrl !== null} onClose={() => setPosterUrl(null)}>
+      <Modal label="统计海报" open={posterUrl !== null} onClose={() => setPosterUrl(null)}>
         {posterUrl && (
           <div>
             <p className="text-center text-[17px] font-bold text-[var(--text-primary)]">本周小成就海报</p>

@@ -7,6 +7,8 @@ export const STALE_FOCUS_MS = 6 * 3600_000
 export const MAX_FUTURE_FOCUS_MS = (MAX_FOCUS_MINUTES + 1) * 60_000
 
 export interface PersistedFocus {
+  sessionId?: string
+  epoch?: string
   status: 'running' | 'paused'
   /** 缺省视为 pomodoro，100% 兼容旧版持久化格式 */
   mode?: FocusMode
@@ -60,6 +62,11 @@ export function sanitizePersistedFocus(raw: unknown, now = Date.now()): Sanitize
   if (!isRecord(raw)) return { kind: 'invalid' }
   if (raw.status !== 'running' && raw.status !== 'paused') return { kind: 'invalid' }
 
+  if (raw.mode !== undefined && raw.mode !== 'flowtime' && raw.mode !== 'pomodoro') return { kind: 'invalid' }
+  const identity = {
+    sessionId: typeof raw.sessionId === 'string' && raw.sessionId.length <= 100 ? raw.sessionId.trim() : undefined,
+    epoch: typeof raw.epoch === 'string' ? raw.epoch : '',
+  }
   const mode: FocusMode = raw.mode === 'flowtime' ? 'flowtime' : 'pomodoro'
   const taskId = typeof raw.taskId === 'string' && raw.taskId.trim() ? raw.taskId.trim().slice(0, 100) : null
   const taskTitle = typeof raw.taskTitle === 'string' && raw.taskTitle.trim() ? raw.taskTitle.trim().slice(0, 60) : null
@@ -70,12 +77,13 @@ export function sanitizePersistedFocus(raw: unknown, now = Date.now()): Sanitize
     if (raw.status === 'running') {
       if (!isFinitePositive(raw.startedAt)) return { kind: 'invalid' }
       const elapsedSec = Math.floor((now - raw.startedAt) / 1000)
-      if (elapsedSec < -60) return { kind: 'invalid' }
+      if (elapsedSec < 0) return { kind: 'invalid' }
       const safeElapsed = Math.max(0, elapsedSec)
       const session: PersistedFocus = {
+        ...identity,
         status: 'running',
         mode: 'flowtime',
-        minutes: clampFocusMinutes(Math.max(1, Math.round(safeElapsed / 60)), 1),
+        minutes,
         targetEndTime: null,
         remainingAtPause: null,
         startedAt: raw.startedAt,
@@ -94,6 +102,7 @@ export function sanitizePersistedFocus(raw: unknown, now = Date.now()): Sanitize
     }
     const elapsedAtPause = Math.floor(raw.elapsedAtPause)
     const session: PersistedFocus = {
+      ...identity,
       status: 'paused',
       mode: 'flowtime',
       minutes,
@@ -114,9 +123,10 @@ export function sanitizePersistedFocus(raw: unknown, now = Date.now()): Sanitize
 
   if (raw.status === 'running') {
     if (!isFinitePositive(raw.targetEndTime)) return { kind: 'invalid' }
-    if (raw.targetEndTime - now > MAX_FUTURE_FOCUS_MS) return { kind: 'invalid' }
+    if (raw.targetEndTime - now > Math.min(MAX_FUTURE_FOCUS_MS, minutes * 60_000 + 1000)) return { kind: 'invalid' }
 
     const session: PersistedFocus = {
+      ...identity,
       status: 'running',
       mode: 'pomodoro',
       minutes,
@@ -127,7 +137,7 @@ export function sanitizePersistedFocus(raw: unknown, now = Date.now()): Sanitize
       alsoCheckIn,
     }
 
-    if (raw.targetEndTime > now + 1000) {
+    if (raw.targetEndTime > now) {
       return {
         kind: 'running',
         session,
@@ -146,6 +156,7 @@ export function sanitizePersistedFocus(raw: unknown, now = Date.now()): Sanitize
 
   const remainingAtPause = Math.min(minutes * 60, Math.max(1, Math.ceil(raw.remainingAtPause)))
   const session: PersistedFocus = {
+    ...identity,
     status: 'paused',
     mode: 'pomodoro',
     minutes,

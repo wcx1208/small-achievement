@@ -1,8 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  clearPreImportSnapshot,
-  commitImportTransactional,
   createSeedData,
   defaultSettings,
   getPreImportSnapshotMeta,
@@ -12,9 +10,10 @@ import {
   normalizeBackup,
   normalizeData,
   PRE_IMPORT_SNAPSHOT_KEY,
-  saveData,
-  savePreImportSnapshot,
   STORAGE_KEY,
+  writeData,
+  withWriteLock,
+  emptyData,
 } from './index'
 
 function installMockLocalStorage(opts?: { failKeyOnFirstLarge?: string; maxSetLength?: number }) {
@@ -198,12 +197,11 @@ test('normalizeBackup unwraps envelope and strictly rejects invalid dates and ti
 test('pre-import snapshot save/load/clear and automatic media stripping + storage usage calculation', async () => {
   installMockLocalStorage()
   const seed = createSeedData()
-  await saveData(seed)
+  writeData(seed, null)
 
   // 常规快照保存与恢复
-  const res1 = savePreImportSnapshot(seed)
-  assert.equal(res1.ok, true)
-  assert.equal(res1.strippedMedia, false)
+  writeData(seed, localStorage.getItem(STORAGE_KEY), 'import', seed)
+  assert.ok(!getPreImportSnapshotMeta()?.strippedMedia)
   const meta1 = getPreImportSnapshotMeta()
   assert.ok(meta1)
   assert.equal(meta1.tasksCount, seed.tasks.length)
@@ -223,11 +221,8 @@ test('pre-import snapshot save/load/clear and automatic media stripping + storag
       customIcon: largeIcon,
     },
   }
-  await saveData(mediaHeavy)
-  const res2 = savePreImportSnapshot(mediaHeavy)
-  assert.equal(res2.ok, true)
-  assert.equal(res2.strippedMedia, true)
-  assert.equal(res2.meta?.strippedMedia, true)
+  writeData(mediaHeavy, localStorage.getItem(STORAGE_KEY), 'import', mediaHeavy)
+  assert.equal(getPreImportSnapshotMeta()?.strippedMedia, true)
   const loaded2 = loadPreImportSnapshot()
   assert.ok(loaded2)
   assert.deepEqual(loaded2.settings.wallpaper, { type: 'preset', value: 'sunrise' })
@@ -247,7 +242,7 @@ test('pre-import snapshot save/load/clear and automatic media stripping + storag
   )
 
   // Quota 异常降级场景：小壁纸但在写快照时抛 QuotaExceededError，降级剥离后仍写入成功
-  const store = installMockLocalStorage({ failKeyOnFirstLarge: PRE_IMPORT_SNAPSHOT_KEY })
+  const store = installMockLocalStorage({ failKeyOnFirstLarge: STORAGE_KEY })
   const smallMedia = {
     ...seed,
     settings: {
@@ -255,17 +250,15 @@ test('pre-import snapshot save/load/clear and automatic media stripping + storag
       wallpaper: { type: 'image' as const, value: 'data:image/png;base64,SMALL', opacity: 1 },
     },
   }
-  const res3 = savePreImportSnapshot(smallMedia)
-  assert.equal(res3.ok, true)
-  assert.equal(res3.strippedMedia, true)
-  assert.ok(store.has(PRE_IMPORT_SNAPSHOT_KEY))
-
-  clearPreImportSnapshot()
+  const revision = writeData(seed, null, 'import', smallMedia)
+  assert.equal(getPreImportSnapshotMeta()?.strippedMedia, true)
+  assert.ok(store.has(STORAGE_KEY))
+  writeData(loadPreImportSnapshot()!, revision, 'restore')
   assert.equal(getPreImportSnapshotMeta(), null)
   assert.equal(loadPreImportSnapshot(), null)
 
   // 确认 loadData 从 mock localStorage 可读
-  await saveData(seed)
+  writeData(seed, localStorage.getItem(STORAGE_KEY))
   const loadedFromMain = await loadData()
   assert.equal(loadedFromMain.data.tasks.length, seed.tasks.length)
   assert.ok(store.has(STORAGE_KEY))
@@ -309,23 +302,47 @@ test('normalizeData preserves new optional fields and enforces 12-cup water cap 
   assert.equal(normalized.settings.showFiveDayStrip, true)
 })
 
-test('commitImportTransactional writes main storage before snapshot so QuotaExceededError never corrupts existing snapshot', async () => {
-  const prev = createSeedData()
-  const next = { ...createSeedData(), notes: [] }
+test('failed import and restore leave main and previous snapshot intact', () => {
+  const store = installMockLocalStorage({ maxSetLength: 100 })
+  const prior = createSeedData()
+  const raw = JSON.stringify(prior)
+  store.set(STORAGE_KEY, raw)
+  store.set(PRE_IMPORT_SNAPSHOT_KEY, 'old')
+  const before = new Map(store)
+  assert.throws(() => writeData(emptyData(), raw, 'import', prior), /存储空间不足/)
+  assert.throws(() => writeData(prior, raw, 'restore'), /存储空间不足/)
+  assert.deepEqual(store, before)
+})
 
-  // 1. 主存储写入失败时，绝不覆盖或产生孤儿快照
-  const storeFail = installMockLocalStorage({ maxSetLength: 100 })
-  storeFail.set(PRE_IMPORT_SNAPSHOT_KEY, 'EXISTING_VALID_SNAPSHOT')
-  await assert.rejects(() => commitImportTransactional(prev, next), /存储空间不足/)
-  assert.equal(storeFail.get(PRE_IMPORT_SNAPSHOT_KEY), 'EXISTING_VALID_SNAPSHOT')
+test('old snapshots survive edits, malformed snapshots cannot blank the app, rollback consumes once', () => {
+  const store = installMockLocalStorage()
+  const seed = createSeedData()
+  const raw = writeData(emptyData(), null, 'import', seed)
+  const snapshot = JSON.parse(raw)._snapshot
+  assert.deepEqual(loadPreImportSnapshot(), normalizeData(seed))
+  store.set(STORAGE_KEY, JSON.stringify(emptyData()))
+  store.set(PRE_IMPORT_SNAPSHOT_KEY, JSON.stringify({ ...snapshot, data: {} }))
+  assert.equal(loadPreImportSnapshot(), null)
+  store.set(PRE_IMPORT_SNAPSHOT_KEY, JSON.stringify(snapshot))
+  const edit = writeData(emptyData(), localStorage.getItem(STORAGE_KEY))
+  const restored = writeData(loadPreImportSnapshot()!, edit, 'restore')
+  store.set(PRE_IMPORT_SNAPSHOT_KEY, JSON.stringify(snapshot))
+  assert.equal(loadPreImportSnapshot(), null)
+  assert.equal(loadData().data.notes.length, seed.notes.length)
+  assert.throws(() => writeData(seed, edit, 'restore'), /其他页面/)
+  assert.equal(store.get(STORAGE_KEY), restored)
+})
 
-  // 2. 主存储写入成功后，自动写入导入前快照
-  const storeOk = installMockLocalStorage()
-  const result = await commitImportTransactional(prev, next)
-  assert.equal(result.saved, true)
-  assert.equal(result.snapshot.ok, true)
-  assert.ok(storeOk.has(STORAGE_KEY))
-  assert.ok(storeOk.has(PRE_IMPORT_SNAPSHOT_KEY))
-  const restored = loadPreImportSnapshot()
-  assert.equal(restored?.notes.length, prev.notes.length)
+test('two tabs with one baseline cannot overwrite each other or lose the inline snapshot', async () => {
+  const store = installMockLocalStorage()
+  const seed = createSeedData()
+  const raw = writeData(emptyData(), null, 'import', seed)
+  const attempts = await Promise.allSettled([1, 2].map(n => withWriteLock(() =>
+    writeData({ ...emptyData(), waterLogs: { '2026-12-30': n } }, raw))))
+  assert.equal(attempts.filter(item => item.status === 'fulfilled').length, 1)
+  assert.equal(loadData().data.waterLogs?.['2026-12-30'], 1)
+  assert.deepEqual(loadPreImportSnapshot(), normalizeData(seed))
+  assert.ok(!JSON.stringify(loadData().data).includes('_snapshot'))
+  assert.throws(() => writeData(seed, raw, 'import', seed), /其他页面/)
+  assert.ok(!store.has(PRE_IMPORT_SNAPSHOT_KEY))
 })

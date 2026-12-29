@@ -7,7 +7,6 @@ import type {
   AppData,
   AppSettings,
   DiaryEntry,
-  FocusMode,
   MoodLog,
   Note,
   Repeat,
@@ -24,6 +23,7 @@ import { getStreak, getTodayStatus, isSkippedCheckIn, MAX_WATER_CUPS } from '../
 import { isValidDateKey, todayStr } from '../lib/date'
 import { mergeTags } from '../lib/tags'
 import { refreshWidgetNow } from '../plugins/widget'
+import { applyFocus, ensureDone, type FocusCredit } from './focusCredit'
 import { uid } from '../lib/uid'
 
 /** 全局数据上下文：页面组件不直接碰 localStorage，一律通过这里的 action 修改 */
@@ -108,20 +108,14 @@ interface DataContextValue {
   setArchived: (id: string, archived: boolean) => Promise<boolean>
   toggleCheckIn: (taskId: string, targetDate?: string) => Promise<ToggleResult>
   skipCheckIn: (taskId: string, targetDate?: string) => Promise<SkipResult>
-  addFocusSession: (input: {
-    taskId?: string
-    taskTitle?: string
-    minutes: number
-    date?: string
-    mode?: FocusMode
-    category?: TaskCategory
-    reflection?: string
-  }) => Promise<string | null>
+  addFocusSession: (input: FocusCredit, activeRaw: string) => Promise<boolean>
+  ensureFocusCheckIn: (id: string, date: string, sessionId: string) => Promise<boolean>
   updateFocusReflection: (sessionId: string, reflection: string) => Promise<boolean>
   setWaterCups: (cups: number, targetDate?: string) => Promise<boolean>
   addMoodLog: (input: MoodInput) => Promise<boolean>
   deleteMoodLog: (id: string) => Promise<boolean>
   saveDiary: (input: {
+    updatedAt?: number
     id?: string
     date: string
     text: string
@@ -130,9 +124,9 @@ interface DataContextValue {
     tags?: string[]
   }) => Promise<boolean>
   deleteDiary: (id: string) => Promise<boolean>
-  saveNote: (input: { id?: string; text: string; color?: string; pinned?: boolean; tags?: string[] }) => Promise<boolean>
+  saveNote: (input: { id?: string; updatedAt?: number; text: string; color?: string; pinned?: boolean; tags?: string[] }) => Promise<boolean>
   togglePinNote: (id: string) => Promise<boolean>
-  deleteNote: (id: string) => Promise<boolean>
+  deleteNote: (id: string, updatedAt: number) => Promise<boolean>
   setWallpaper: (w: Wallpaper) => Promise<boolean>
   setCustomIcon: (dataUrl: string | null) => Promise<boolean>
   updateSettings: (patch: Partial<AppSettings>) => Promise<boolean>
@@ -160,6 +154,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const dataRef = useRef<AppData | null>(null)
   const todayRef = useRef<string>(initialDay)
   const selectedDateRef = useRef<string>(initialDay)
+  const revision = useRef<string | null>(null)
+  const externalChange = useRef(0)
   const saveChain = useRef<Promise<void>>(Promise.resolve())
 
   const notify = useCallback((msg: string) => {
@@ -205,9 +201,17 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let cancelled = false
-    const load = async () => {
+    const load = () => {
       try {
-        const result = await storage.loadData()
+        const raw = localStorage.getItem(storage.STORAGE_KEY)
+        if (cancelled || (dataRef.current && raw === revision.current)) return
+        const result = storage.loadData(raw)
+        if (dataRef.current) {
+          externalChange.current++
+          setBadgeQueue([])
+          emitGlobalEvent('xcj:external-change')
+        }
+        revision.current = localStorage.getItem(storage.STORAGE_KEY)
         if (cancelled) return
         const missingBadges = evaluateBadges(result.data)
         const hydrated = missingBadges.length
@@ -233,8 +237,26 @@ export function DataProvider({ children }: { children: ReactNode }) {
         setStorageWarning((error as Error).message || '数据读取失败，已进入安全模式。')
       }
     }
-    void load()
-    return () => { cancelled = true }
+    const refresh = () => {
+      void storage.withWriteLock(load).catch(() => {
+        if (cancelled) return
+        setData(current => current ?? storage.emptyData())
+        setStorageWarning('无法锁定本地记录，请重新打开应用。')
+      })
+    }
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === storage.STORAGE_KEY || event.key === null) refresh()
+    }
+    window.addEventListener('storage', onStorage)
+    window.addEventListener('pageshow', refresh)
+    window.addEventListener('xcj:reload', refresh)
+    refresh()
+    return () => {
+      cancelled = true
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener('pageshow', refresh)
+      window.removeEventListener('xcj:reload', refresh)
+    }
   }, [])
 
   // 跨天后自动刷新所有以 today 为基准的派生数据；回到前台时也会补一次检查。
@@ -289,37 +311,54 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
   /** 统一提交入口：串行写入，避免连续点击时后一次覆盖前一次；返回 null 表示业务校验未通过不落库 */
   const commit = useCallback(
-    async (updater: (current: AppData) => AppData | null, announceBadges = true): Promise<boolean> => {
+    async (
+      updater: (current: AppData) => AppData | null,
+      announceBadges = true,
+      mode: storage.WriteMode = 'edit',
+      activeRaw?: string,
+    ): Promise<boolean> => {
+      const seen = externalChange.current
       let succeeded = false
-      const run = async () => {
+      const run = () => storage.withWriteLock(() => {
         const current = dataRef.current
         if (!current) return
-        try {
-          const updated = updater(current)
-          if (!updated) return
-          let next = updated
-          const newIds = evaluateBadges(next)
-          if (newIds.length) {
-            next = {
-              ...next,
-              badges: [...next.badges, ...newIds.map((id) => ({ id, unlockedAt: Date.now() }))],
-            }
+        // 另一个标签已结算、暂停或取消时，旧计时器只需同步，无需弹出写冲突。
+        if (activeRaw && localStorage.getItem(storage.FOCUS_ACTIVE_KEY) !== activeRaw) return
+        if (seen !== externalChange.current) throw new Error('记录已更新，请核对后重试。')
+        storage.assertCurrent(revision.current)
+        const updated = updater(current)
+        if (!updated) return
+        let next = updated
+        const newIds = evaluateBadges(next)
+        if (newIds.length) {
+          next = {
+            ...next,
+            badges: [...next.badges, ...newIds.map((id) => ({ id, unlockedAt: Date.now() }))],
           }
-          await storage.saveData(next)
-          dataRef.current = next
-          setData(next)
-          if (newIds.length) {
-            setBadgeQueue((q) => (announceBadges ? [...q, ...newIds.map((id) => BADGE_MAP[id])] : q))
-          }
-          const currentDay = syncToday(todayStr())
-          if (next.tasks !== current.tasks || next.checkIns !== current.checkIns) {
-            scheduleWidgetSync(next, currentDay)
-          }
-          succeeded = true
-        } catch (error) {
-          notify((error as Error).message || '保存失败，请稍后再试。')
         }
-      }
+        revision.current = storage.writeData(next, revision.current, mode, current)
+        if (mode !== 'edit') {
+          setBadgeQueue([])
+          setPreImportSnapshotMeta(storage.getPreImportSnapshotMeta())
+          emitGlobalEvent('xcj:data-reset')
+        }
+        if (activeRaw) {
+          try { localStorage.removeItem(storage.FOCUS_ACTIVE_KEY) } catch { /* 恢复时按 ID 去重 */ }
+        }
+        dataRef.current = next
+        setData(next)
+        if (newIds.length) {
+          setBadgeQueue((q) => (announceBadges ? [...q, ...newIds.map((id) => BADGE_MAP[id])] : q))
+        }
+        const currentDay = syncToday(todayStr())
+        if (next.tasks !== current.tasks || next.checkIns !== current.checkIns) {
+          scheduleWidgetSync(next, currentDay)
+        }
+        succeeded = true
+      }).catch((error) => {
+        emitGlobalEvent('xcj:reload')
+        notify(error?.message || '保存失败，请稍后再试。')
+      })
       const queued = saveChain.current.then(run, run)
       saveChain.current = queued
       await queued
@@ -531,40 +570,17 @@ export function DataProvider({ children }: { children: ReactNode }) {
   )
 
   const addFocusSession = useCallback(
-    async (input: {
-      taskId?: string
-      taskTitle?: string
-      minutes: number
-      date?: string
-      mode?: FocusMode
-      category?: TaskCategory
-      reflection?: string
-    }): Promise<string | null> => {
-      const minutes = Math.max(1, Math.min(240, Math.round(input.minutes)))
-      const date = input.date && isValidDateKey(input.date) ? input.date : syncToday(todayStr())
-      const sessionId = uid()
-      const ok = await commit((current) => {
-        const liveTask = input.taskId ? current.tasks.find((t) => t.id === input.taskId && !t.archived) : undefined
-        const cleanRefl = input.reflection?.trim().slice(0, 200) || undefined
-        const nextSessions = [
-          ...(current.focusSessions ?? []),
-          {
-            id: sessionId,
-            ...(liveTask ? { taskId: liveTask.id } : {}),
-            taskTitle: input.taskTitle || liveTask?.title || '自由专注',
-            date,
-            minutes,
-            ...(input.mode ? { mode: input.mode } : {}),
-            ...(input.category ?? liveTask?.category ? { category: input.category ?? liveTask?.category } : {}),
-            ...(cleanRefl ? { reflection: cleanRefl } : {}),
-            completedAt: Date.now(),
-          },
-        ]
-        return { ...current, focusSessions: nextSessions }
-      })
-      return ok ? sessionId : null
-    },
-    [commit, syncToday],
+    (credit: FocusCredit, activeRaw: string) =>
+      commit(current => applyFocus(current, credit), true, 'edit', activeRaw),
+    [commit],
+  )
+
+  const ensureFocusCheckIn = useCallback(
+    (id: string, date: string, sessionId: string) => commit((current) => {
+      if (!current.focusSessions?.some(s => s.id === sessionId && s.taskId === id && s.date === date)) return null
+      return ensureDone(current, id, date, Date.now())
+    }),
+    [commit],
   )
 
   const updateFocusReflection = useCallback(
@@ -627,7 +643,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
   /** 日记：新建或编辑（自动提取 #标签） */
   const saveDiary = useCallback(
-    async (input: { id?: string; date: string; text: string; weather?: string; mood?: string; tags?: string[] }) => {
+    async (input: { id?: string; updatedAt?: number; date: string; text: string; weather?: string; mood?: string; tags?: string[] }) => {
       const text = input.text.trim()
       if (!text) return false
       const tags = mergeTags(input.tags, text)
@@ -635,6 +651,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
         const now = Date.now()
         let diaries: DiaryEntry[]
         if (input.id) {
+          const existing = current.diaries.find(item => item.id === input.id)
+          if (!existing || existing.updatedAt !== input.updatedAt) throw new Error('原文已更改或删除。请复制草稿后重新打开。')
           diaries = current.diaries.map((d) =>
             d.id === input.id
               ? {
@@ -644,7 +662,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
                   weather: input.weather,
                   mood: input.mood,
                   tags: tags.length ? tags : undefined,
-                  updatedAt: now,
+                  updatedAt: Math.max(now, existing.updatedAt + 1),
                 }
               : d,
           )
@@ -675,7 +693,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
   /** 便签：新建或编辑（自动提取 #标签）；不指定颜色时随机取色 */
   const saveNote = useCallback(
-    async (input: { id?: string; text: string; color?: string; pinned?: boolean; tags?: string[] }) => {
+    async (input: { id?: string; updatedAt?: number; text: string; color?: string; pinned?: boolean; tags?: string[] }) => {
       const text = input.text.trim()
       if (!text) return false
       const tags = mergeTags(input.tags, text)
@@ -683,6 +701,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
         const now = Date.now()
         let notes: Note[]
         if (input.id) {
+          const existing = current.notes.find(item => item.id === input.id)
+          if (!existing || existing.updatedAt !== input.updatedAt) throw new Error('原文已更改或删除。请复制草稿后重新打开。')
           notes = current.notes.map((n) =>
             n.id === input.id
               ? {
@@ -691,7 +711,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
                   color: input.color ?? n.color,
                   pinned: input.pinned ?? n.pinned,
                   tags: tags.length ? tags : undefined,
-                  updatedAt: now,
+                  updatedAt: Math.max(now, existing.updatedAt + 1),
                 }
               : n,
           )
@@ -720,14 +740,19 @@ export function DataProvider({ children }: { children: ReactNode }) {
     async (id: string) => {
       return commit((current) => ({
         ...current,
-        notes: current.notes.map((n) => (n.id === id ? { ...n, pinned: !n.pinned, updatedAt: Date.now() } : n)),
+        notes: current.notes.map((n) => (n.id === id ? { ...n, pinned: !n.pinned, updatedAt: Math.max(Date.now(), n.updatedAt + 1) } : n)),
       }))
     },
     [commit],
   )
 
-  const deleteNote = useCallback(async (id: string) => {
-    return commit((current) => ({ ...current, notes: current.notes.filter((n) => n.id !== id) }))
+  const deleteNote = useCallback(async (id: string, updatedAt: number) => {
+    return commit((current) => {
+      if (!current.notes.some(n => n.id === id && n.updatedAt === updatedAt)) {
+        throw new Error('便签已更改或删除，请核对最新内容。')
+      }
+      return { ...current, notes: current.notes.filter(n => n.id !== id) }
+    })
   }, [commit])
 
   const setWallpaper = useCallback(async (w: Wallpaper) => {
@@ -749,74 +774,27 @@ export function DataProvider({ children }: { children: ReactNode }) {
     return commit((current) => ({ ...current, settings: { ...current.settings, ...patch } }))
   }, [commit])
 
-  /**
-   * 事务化导入备份（修复 P1 #12 & P0 #2）：
-   * 先将新数据落盘到主存储，再写入导入前快照；失败时主数据、快照与 React 状态均不失同步；
-   * 成功后取消活跃专注会话避免写入幽灵打卡。
-   */
-  const importData = useCallback(
-    async (raw: unknown): Promise<boolean> => {
-      let normalized: AppData
-      try {
-        normalized = storage.normalizeBackup(raw)
-      } catch (error) {
-        notify(`导入未完成：${(error as Error).message || '备份文件格式无法识别'}`)
-        return false
-      }
-      let succeeded = false
-      const run = async () => {
-        const previous = dataRef.current
-        if (!previous) return
-        try {
-          const newIds = evaluateBadges(normalized)
-          const finalData = newIds.length
-            ? {
-                ...normalized,
-                badges: [...normalized.badges, ...newIds.map((id) => ({ id, unlockedAt: Date.now() }))],
-              }
-            : normalized
-          const tx = await storage.commitImportTransactional(previous, finalData)
-          dataRef.current = finalData
-          setData(finalData)
-          setPreImportSnapshotMeta(tx.snapshot.ok ? tx.snapshot.meta : storage.getPreImportSnapshotMeta())
-          const currentDay = syncToday(todayStr())
-          scheduleWidgetSync(finalData, currentDay)
-          emitGlobalEvent('xcj:data-reset')
-          succeeded = true
-        } catch (error) {
-          setPreImportSnapshotMeta(storage.getPreImportSnapshotMeta())
-          notify((error as Error).message || '导入失败，现有数据未受影响。')
-        }
-      }
-      const queued = saveChain.current.then(run, run)
-      saveChain.current = queued
-      await queued
-      return succeeded
-    },
-    [notify, scheduleWidgetSync, syncToday],
-  )
-
-  /** 一键回退到上一次导入前的数据快照 */
-  const restorePreImportSnapshot = useCallback(async () => {
-    const meta = storage.getPreImportSnapshotMeta()
-    const snapshot = storage.loadPreImportSnapshot()
-    if (!snapshot) {
-      setPreImportSnapshotMeta(null)
-      notify('未找到可恢复的导入前快照')
+  const importData = useCallback(async (raw: unknown) => {
+    try {
+      const next = storage.normalizeBackup(raw)
+      return await commit(() => next, false, 'import')
+    } catch (error) {
+      notify((error as Error).message || '备份文件格式无法识别')
       return false
     }
-    const ok = await commit(() => snapshot, false)
-    if (!ok) return false
-    storage.clearPreImportSnapshot()
-    setPreImportSnapshotMeta(null)
-    emitGlobalEvent('xcj:data-reset')
-    notify(
-      meta?.strippedMedia
-        ? '已恢复到导入前的记录（自定义图片壁纸与图标因空间限制未包含在快照中）'
-        : '已恢复到导入前的数据状态',
-    )
-    return true
   }, [commit, notify])
+
+  const restorePreImportSnapshot = useCallback(async () => {
+    const ok = await commit(() => {
+      const snapshot = storage.loadPreImportSnapshot()
+      if (!snapshot) throw new Error('快照缺失或损坏，未更改当前记录。')
+      return snapshot
+    }, false, 'restore')
+    if (ok) notify(preImportSnapshotMeta?.strippedMedia
+      ? '已恢复导入前记录，快照因空间限制未包含自定义图片'
+      : '已恢复到导入前的数据状态')
+    return ok
+  }, [commit, notify, preImportSnapshotMeta])
 
   const resetData = useCallback(
     async (mode: 'seed' | 'empty') => {
@@ -825,9 +803,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
           mode === 'seed'
             ? { ...storage.createSeedData(), settings: current.settings }
             : storage.emptyData(current.settings),
-        false,
+        false, 'reset',
       )
-      if (ok) emitGlobalEvent('xcj:data-reset')
       return ok
     },
     [commit],
@@ -861,6 +838,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
         toggleCheckIn,
         skipCheckIn,
         addFocusSession,
+        ensureFocusCheckIn,
         updateFocusReflection,
         setWaterCups,
         addMoodLog,

@@ -118,11 +118,12 @@ export function FocusModal() {
   }
 
   const handleFinishWithReflection = async () => {
+    if (savingReflection) return
     const trimmed = reflection.trim()
     if (trimmed && done?.sessionId && !savingReflection) {
       setSavingReflection(true)
       try {
-        await saveDoneReflection(trimmed)
+        if (!await saveDoneReflection(trimmed)) return
       } finally {
         setSavingReflection(false)
       }
@@ -135,7 +136,7 @@ export function FocusModal() {
   const ringEnd = isFlow ? '#5856D6' : '#FF6B2C'
 
   return (
-    <Modal open={modalOpen} onClose={requestClose} closeOnBackdrop={status !== 'running'}>
+    <Modal label="专注计时" open={modalOpen} onClose={requestClose} closeOnBackdrop={status !== 'running'}>
       {/* 头部标题与模式标签 */}
       <div className="text-center">
         <span
@@ -400,7 +401,7 @@ export function FocusModal() {
               className="sheet-btn text-emerald-600 dark:text-emerald-400"
             >
               <CheckCircleIcon size={18} />
-              <span>顺手打卡「{done.taskTitle}」</span>
+              <span>为 {done.date} 打卡「{done.taskTitle}」</span>
             </button>
           )}
 

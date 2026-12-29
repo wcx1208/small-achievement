@@ -25,6 +25,50 @@ import {
 
 export type JournalSubTab = 'diary' | 'notes' | 'mood'
 
+const draftKey = 'xiaochengjiu/journal/drafts'
+const emptyDrafts = { diary: '', notes: '', mood: '' }
+
+function readDrafts() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(draftKey) ?? 'null')
+    if (saved && Object.keys(emptyDrafts).every(key => typeof saved[key] === 'string')) {
+      return saved as typeof emptyDrafts
+    }
+  } catch { /* 受限环境继续使用当前页面内存 */ }
+  return emptyDrafts
+}
+
+function useDraftGuard(dirty: boolean, saving: boolean, close: () => void) {
+  const [confirm, setConfirm] = useState(false)
+  useEffect(() => {
+    if (!dirty) return
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = true
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [dirty])
+  const requestClose = () => {
+    if (saving) return
+    if (dirty) setConfirm(true)
+    else close()
+  }
+  const dialog = (
+    <Modal label="放弃未保存的修改" open={confirm && dirty} onClose={() => setConfirm(false)}>
+      <h3 className="text-center text-[17px] font-bold">放弃未保存的修改？</h3>
+      <div className="mt-4 flex gap-2">
+        <button type="button" className="btn-secondary flex-1" onClick={() => setConfirm(false)}>继续编辑</button>
+        <button type="button" className="btn-secondary flex-1 text-red-500" onClick={() => {
+          setConfirm(false)
+          close()
+        }}>放弃修改</button>
+      </div>
+    </Modal>
+  )
+  return { requestClose, dialog }
+}
+
 interface MemoryItem {
   id: string
   kind: string
@@ -59,10 +103,20 @@ export function JournalPage({
     onSubTabChange?.(next)
   }
 
-  const [editingDiary, setEditingDiary] = useState<DiaryEntry | 'new' | null>(null)
+  const [editingDiary, setEditingDiary] = useState<(DiaryEntry & { expanded?: boolean }) | 'new' | null>(null)
   const [editingNote, setEditingNote] = useState<Note | null>(null)
   const [moodOpen, setMoodOpen] = useState(false)
-  const [quickDraft, setQuickDraft] = useState('')
+  const [drafts, setDrafts] = useState(readDrafts)
+  const [draftWarning, setDraftWarning] = useState(false)
+  const quickDraft = drafts[subTab]
+  const setQuickDraft = (value: string) => setDrafts(prev => ({ ...prev, [subTab]: value }))
+  useEffect(() => {
+    try {
+      if (Object.values(drafts).some(Boolean)) sessionStorage.setItem(draftKey, JSON.stringify(drafts))
+      else sessionStorage.removeItem(draftKey)
+      setDraftWarning(false)
+    } catch { setDraftWarning(true) }
+  }, [drafts])
   const [quickMoodIdx, setQuickMoodIdx] = useState<number>(0)
   const [noteColor, setNoteColor] = useState('amber')
   const [filterNoteColor, setFilterNoteColor] = useState<string>('all')
@@ -71,6 +125,12 @@ export function JournalPage({
   const [showMemory, setShowMemory] = useState(true)
   const [quickSaving, setQuickSaving] = useState(false)
   const [confirmDiaryId, setConfirmDiaryId] = useState<string | null>(null)
+
+  useEffect(() => {
+    const cancelDelete = () => setConfirmDiaryId(null)
+    window.addEventListener('xcj:external-change', cancelDelete)
+    return () => window.removeEventListener('xcj:external-change', cancelDelete)
+  }, [])
 
   const today = ctx?.today ?? ''
   const data = ctx?.data
@@ -293,9 +353,12 @@ export function JournalPage({
         <div className="flex items-start gap-2">
           <textarea
             id="journal-quick-input"
+            aria-label={subTab === 'diary' ? '日记速记' : subTab === 'notes' ? '便签速记' : '情绪速记'}
+            disabled={quickSaving}
             value={quickDraft}
             onChange={(e) => setQuickDraft(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return
               if (e.key === 'Enter' && (e.metaKey || e.ctrlKey || (!e.shiftKey && subTab !== 'diary'))) {
                 e.preventDefault()
                 void handleQuickCapture()
@@ -309,10 +372,15 @@ export function JournalPage({
                   : '随手记下一段生活碎片，支持 #标签（Cmd/Ctrl+Enter 发送）…'
             }
             rows={2}
-            maxLength={1000}
+            maxLength={subTab === 'mood' ? 500 : 1000}
             className="input flex-1 resize-none py-2.5 text-[14px] leading-relaxed"
           />
         </div>
+        {quickDraft && (
+          <p className="mt-1.5 text-right text-[11px] text-[var(--text-muted)] tabular-nums" role="status">
+            {draftWarning ? '暂存失败，离开前请先保存' : '本标签页草稿'} · {quickDraft.length}/{subTab === 'mood' ? 500 : 1000}
+          </p>
+        )}
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
           {subTab === 'notes' ? (
             <div className="flex items-center gap-1.5">
@@ -360,6 +428,7 @@ export function JournalPage({
                     id: '',
                     date: today,
                     text: quickDraft,
+                    expanded: true,
                     weather: '☀️ 晴朗',
                     mood: `${MOOD_OPTIONS[quickMoodIdx].emoji} ${MOOD_OPTIONS[quickMoodIdx].label}`,
                     createdAt: Date.now(),
@@ -525,9 +594,10 @@ export function JournalPage({
 
         {/* 便签纸张色筛选（合并原 NotesPage 能力） */}
         {subTab === 'notes' && data.notes.length > 0 && (
-          <div className="flex items-center gap-1.5">
+          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto whitespace-nowrap [&>button]:shrink-0">
             <button
               type="button"
+              aria-pressed={filterNoteColor === 'all'}
               onClick={() => setFilterNoteColor('all')}
               className={`min-h-[30px] rounded-full px-2.5 text-[11px] font-medium transition ${
                 filterNoteColor === 'all'
@@ -541,6 +611,7 @@ export function JournalPage({
               <button
                 key={c.id}
                 type="button"
+                aria-pressed={filterNoteColor === c.id}
                 onClick={() => setFilterNoteColor(filterNoteColor === c.id ? 'all' : c.id)}
                 className={`inline-flex min-h-[30px] items-center gap-1 rounded-full px-2.5 text-[11px] font-medium transition ${
                   filterNoteColor === c.id ? 'bg-[var(--text-primary)] text-white dark:bg-white dark:text-[#111217]' : 'ios-control'
@@ -739,10 +810,11 @@ export function JournalPage({
         today={today}
         onClose={() => setEditingDiary(null)}
         onSave={async (input) => {
-          const ok = await saveDiary(input)
+          const source = editingDiary && editingDiary !== 'new' ? editingDiary : null
+          const ok = await saveDiary({ ...input, updatedAt: source?.updatedAt })
           if (!ok) return false
           setEditingDiary(null)
-          setQuickDraft('')
+          if (source?.expanded) setDrafts(prev => ({ ...prev, diary: '' }))
           showQuote('mood')
           return true
         }}
@@ -752,8 +824,8 @@ export function JournalPage({
       <InlineNoteModal
         note={editingNote}
         onClose={() => setEditingNote(null)}
-        onSave={saveNote}
-        onDelete={deleteNote}
+        onSave={input => saveNote({ ...input, updatedAt: editingNote?.updatedAt })}
+        onDelete={id => editingNote ? deleteNote(id, editingNote.updatedAt) : Promise.resolve(false)}
         notify={notify}
       />
 
@@ -809,10 +881,14 @@ function InlineDiaryModal({
     }
   }
 
-  const canSave = entry !== null && text.trim().length > 0 && !saving
+  const original = entry && entry !== 'new' ? entry : null
+  const dirty = !!entry && (text !== (original?.text ?? '') || date !== (original?.date ?? today) ||
+    weather !== (original?.weather ?? '☀️ 晴朗') || mood !== (original?.mood ?? '😊 开心'))
+  const { requestClose, dialog } = useDraftGuard(dirty, saving, onClose)
+  const canSave = entry !== null && date <= today && text.trim().length > 0 && !saving
 
   return (
-    <Modal open={entry !== null} onClose={onClose} closeOnBackdrop={false}>
+    <Modal label={original?.id ? '编辑日记' : '写日记'} open={entry !== null} onClose={requestClose} closeOnBackdrop={false}>
       <p className="text-center text-[17px] font-bold text-[var(--text-primary)]">
         {entry === 'new' || !entry?.id ? '写日记' : '编辑日记'}
       </p>
@@ -866,12 +942,14 @@ function InlineDiaryModal({
         value={text}
         onChange={(e) => setText(e.target.value)}
         placeholder="写下今天的生活片段或心情，可以用 #标签 分类…"
-        maxLength={2000}
+        aria-label="日记正文"
+        disabled={saving}
+        maxLength={10000}
         rows={6}
         className="input mt-3 w-full resize-none font-serif leading-relaxed"
       />
       <div className="mt-3.5 flex gap-2.5">
-        <button type="button" onClick={onClose} className="btn-secondary shrink-0 px-5">
+        <button type="button" onClick={requestClose} className="btn-secondary shrink-0 px-5">
           取消
         </button>
         <button
@@ -897,6 +975,7 @@ function InlineDiaryModal({
           {saving ? '保存中…' : '保存日记'}
         </button>
       </div>
+      {dialog}
     </Modal>
   )
 }
@@ -933,13 +1012,18 @@ function InlineNoteModal({
     }
   }
 
+  const dirty = !!note && (text !== note.text || color !== note.color || pinned !== Boolean(note.pinned))
+  const { requestClose, dialog } = useDraftGuard(dirty, saving, onClose)
+
   return (
-    <Modal open={note !== null} onClose={onClose} closeOnBackdrop={false}>
+    <Modal label="编辑便签" open={note !== null} onClose={requestClose} closeOnBackdrop={false}>
       <p className="text-center text-[17px] font-bold text-[var(--text-primary)]">编辑便签</p>
       <textarea
         value={text}
         onChange={(e) => setText(e.target.value)}
-        maxLength={500}
+        aria-label="便签正文"
+        disabled={saving}
+        maxLength={1000}
         rows={5}
         className="input mt-3 w-full resize-none leading-relaxed"
       />
@@ -1008,7 +1092,7 @@ function InlineNoteModal({
           >
             删除
           </button>
-          <button type="button" onClick={onClose} className="btn-secondary shrink-0 px-4 text-sm">
+          <button type="button" onClick={requestClose} className="btn-secondary shrink-0 px-4 text-sm">
             取消
           </button>
           <button
@@ -1032,6 +1116,7 @@ function InlineNoteModal({
           </button>
         </div>
       )}
+      {dialog}
     </Modal>
   )
 }

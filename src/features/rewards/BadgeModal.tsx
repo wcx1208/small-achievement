@@ -17,7 +17,7 @@ export function BadgeModal({ def, onClose }: BadgeModalProps) {
   }, [def])
 
   return (
-    <Modal open onClose={onClose} closeOnBackdrop={false}>
+    <Modal label="解锁徽章" open onClose={onClose} closeOnBackdrop={false}>
       <div className="anim-badge-pop text-center">
         <div className="mx-auto grid h-20 w-20 place-items-center rounded-3xl bg-orange-500/12 text-5xl">
           {def.emoji}

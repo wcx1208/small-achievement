@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { applyFocus, creditFor, ensureDone } from './focusCredit'
+import { emptyData } from '../storage'
 import { clampFocusMinutes, sanitizePersistedFocus, STALE_FOCUS_MS } from './focusSanitize'
 
 test('clampFocusMinutes handles NaN, non-positive, decimals, and >180 safely', () => {
@@ -199,4 +201,49 @@ test('sanitizePersistedFocus supports flowtime running, paused, stale, and inval
     sanitizePersistedFocus({ status: 'running', mode: 'flowtime', startedAt: now + 120_000 }, now).kind,
     'invalid',
   )
+})
+
+test('midnight recovery uses the deadline, preserves ID and never toggles a completed task', () => {
+  const targetEndTime = new Date(2026, 11, 29, 23, 55).getTime()
+  const now = targetEndTime + 15 * 60_000
+  const input = { status: 'running', sessionId: 'a', minutes: 25, taskId: 't', alsoCheckIn: true, targetEndTime }
+  const result = sanitizePersistedFocus(input, now)
+  assert.equal(result.kind, 'settle-recovered')
+  if (result.kind !== 'settle-recovered') return
+  const credit = creditFor(result.session, true, now)!
+  assert.equal(credit.id, 'a')
+  assert.equal(credit.date, '2026-12-29')
+  assert.equal(credit.completedAt, targetEndTime)
+  const data = emptyData()
+  data.tasks.push({ id: 't', title: 'test', repeat: 'daily', createdAt: 1, archived: false })
+  const next = applyFocus(data, credit)
+  assert.equal(next.checkIns[0].date, credit.date)
+  assert.equal(next.focusSessions?.length, 1)
+  assert.equal(applyFocus(next, credit), next)
+  assert.equal(ensureDone(next, 't', credit.date, now), next)
+  const another = applyFocus(next, { ...credit, id: 'b' })
+  assert.equal(another.checkIns.length, 1)
+  assert.equal(another.focusSessions?.length, 2)
+  data.tasks[0].archived = true
+  assert.equal(applyFocus(data, credit).checkIns.length, 0)
+  assert.equal(applyFocus(data, credit).focusSessions?.[0].taskId, undefined)
+})
+
+test('Flowtime rejects premature credit, caps delayed recovery and counts paused active time only', () => {
+  const now = new Date(2026, 11, 30, 0, 30).getTime()
+  const paused = { sessionId: 'test', mode: 'flowtime' as const, status: 'paused' as const,
+    targetEndTime: null, remainingAtPause: null, taskId: null, taskTitle: null,
+    minutes: 25, alsoCheckIn: false, elapsedAtPause: 59 }
+  assert.equal(creditFor(paused, false, now), null)
+  assert.equal(creditFor({ ...paused, elapsedAtPause: 120 }, false, now)?.minutes, 2)
+  const startedAt = now - 4 * 3600_000
+  const result = sanitizePersistedFocus({ ...paused, status: 'running', startedAt }, now)
+  assert.equal(result.kind, 'settle-stale')
+  if (result.kind !== 'settle-stale') return
+  const credit = creditFor(result.session, true, now)!
+  assert.equal(credit.minutes, 180)
+  assert.equal(credit.date, '2026-12-29')
+  assert.equal(credit.completedAt, startedAt + 3 * 3600_000)
+  assert.equal(sanitizePersistedFocus({ ...paused, mode: 'bad' }, now).kind, 'invalid')
+  assert.equal(sanitizePersistedFocus({ status: 'running', minutes: 1, targetEndTime: now + 500 }, now).kind, 'running')
 })

@@ -201,7 +201,7 @@ export function CropModal({ open, src, aspect, title, outMime, quality = 0.88, m
   }
 
   return (
-    <Modal open={open} onClose={onCancel} closeOnBackdrop={false}>
+    <Modal label="裁剪图片" open={open} onClose={onCancel} closeOnBackdrop={false}>
       <p className="text-center text-[17px] font-bold text-[var(--text-primary)]">{title}</p>
       <div
         onPointerDown={onPointerDown}

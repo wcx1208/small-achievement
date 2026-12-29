@@ -1,58 +1,94 @@
-import { useEffect, useRef, useState } from 'react'
-import type { FocusEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
+import type { FocusEvent as ReactFocusEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
 interface ModalProps {
+  label: string
   open: boolean
   onClose: () => void
   closeOnBackdrop?: boolean
   children: ReactNode
 }
 
-let openModalCount = 0
+const stack: HTMLElement[] = []
+const focusable = 'a[href],button,input,select,textarea,[tabindex],[contenteditable="true"]'
+
+function controls(panel: HTMLElement) {
+  return [...panel.querySelectorAll<HTMLElement>(focusable)].filter(el =>
+    el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length &&
+    getComputedStyle(el).visibility !== 'hidden' && !el.closest('[inert]'))
+}
 let savedBodyOverflow = ''
 
 /**
  * iOS 底部抽屉（移动端真实跟手下滑拖拽物理手感）+ 桌面端居中毛玻璃弹窗
  * 修复 P1 #14：将入场动画层与拖拽 transform 层完全分离，避免 animation-fill-mode: both 冻结下滑手势
  */
-export function Modal({ open, onClose, closeOnBackdrop = true, children }: ModalProps) {
+export function Modal({ label, open, onClose, closeOnBackdrop = true, children }: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null)
   const dragState = useRef<{ pointerId: number; startY: number } | null>(null)
   const [dragOffset, setDragOffset] = useState(0)
   const [dragging, setDragging] = useState(false)
 
-  useEffect(() => {
+  const closeRef = useRef(onClose)
+  useLayoutEffect(() => { closeRef.current = onClose })
+
+  useLayoutEffect(() => {
     if (!open) {
       setDragOffset(0)
       setDragging(false)
       dragState.current = null
       return
     }
-    if (openModalCount === 0) {
+    const panel = panelRef.current!
+    const previous = document.activeElement as HTMLElement | null
+    if (!stack.length) {
       savedBodyOverflow = document.body.style.overflow
       document.body.style.overflow = 'hidden'
     }
-    openModalCount++
-
-    const onBack = () => {
-      const dialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]'))
-      if (dialogs[dialogs.length - 1] === panelRef.current) onClose()
+    stack.push(panel)
+    const top = () => stack[stack.length - 1] === panel
+    const focusPanel = () => panel.focus({ preventScroll: true })
+    if (!panel.contains(document.activeElement)) focusPanel()
+    const onFocus = (e: FocusEvent) => {
+      if (top() && !panel.contains(e.target as Node)) focusPanel()
+    }
+    const onBack = (e: Event) => {
+      if (!top()) return
+      e.stopImmediatePropagation()
+      closeRef.current()
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onBack()
+      if (!top() || e.isComposing || e.defaultPrevented) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onBack(e)
+      }
+      if (e.key !== 'Tab') return
+      const items = controls(panel)
+      const index = items.indexOf(document.activeElement as HTMLElement)
+      if (index < 0 || (e.shiftKey ? index === 0 : index === items.length - 1)) {
+        e.preventDefault()
+        const target = items[e.shiftKey ? items.length - 1 : 0] ?? panel
+        target.focus()
+      }
     }
     window.addEventListener('xcj:back', onBack)
     window.addEventListener('keydown', onKeyDown)
+    document.addEventListener('focusin', onFocus)
     return () => {
-      openModalCount = Math.max(0, openModalCount - 1)
-      if (openModalCount === 0) {
-        document.body.style.overflow = savedBodyOverflow
-      }
+      const wasTop = top()
+      stack.splice(stack.indexOf(panel), 1)
+      if (!stack.length) document.body.style.overflow = savedBodyOverflow
       window.removeEventListener('xcj:back', onBack)
       window.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('focusin', onFocus)
+      if (wasTop) {
+        const target = previous?.isConnected ? previous : stack[stack.length - 1]
+        target?.focus({ preventScroll: true })
+      }
     }
-  }, [open, onClose])
+  }, [open])
 
   if (!open) return null
 
@@ -84,7 +120,7 @@ export function Modal({ open, onClose, closeOnBackdrop = true, children }: Modal
     if (!state || state.pointerId !== e.pointerId) return
     dragState.current = null
     setDragging(false)
-    if (dragOffset > 72) {
+    if (e.type === 'pointerup' && dragOffset > 72) {
       setDragOffset(0)
       onClose()
     } else {
@@ -92,7 +128,7 @@ export function Modal({ open, onClose, closeOnBackdrop = true, children }: Modal
     }
   }
 
-  const handleFocusCapture = (e: FocusEvent<HTMLDivElement>) => {
+  const handleFocusCapture = (e: ReactFocusEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null
     if (!target) return
     if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
@@ -109,6 +145,8 @@ export function Modal({ open, onClose, closeOnBackdrop = true, children }: Modal
       ref={panelRef}
       className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4"
       role="dialog"
+      aria-label={label}
+      tabIndex={-1}
       aria-modal="true"
     >
       <div

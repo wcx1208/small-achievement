@@ -82,7 +82,7 @@ export function MoodModal({
   }
 
   return (
-    <Modal open={open} onClose={onClose} closeOnBackdrop={false}>
+    <Modal label="记录心情" open={open} onClose={onClose} closeOnBackdrop={false}>
       <div className="text-center">
         <h3 className="text-[18px] font-bold text-[var(--text-primary)]">
           {mode === 'checkin' ? '完成啦，此刻感觉如何？' : '记录此刻心情'}

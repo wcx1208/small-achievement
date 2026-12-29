@@ -11,6 +11,9 @@ import type { ReactNode } from 'react'
 import { Capacitor } from '@capacitor/core'
 import { LocalNotifications } from '@capacitor/local-notifications'
 import type { FocusMode } from '../data/types'
+import { uid } from '../lib/uid'
+import { dataEpoch, FOCUS_ACTIVE_KEY, STORAGE_KEY, withWriteLock } from '../storage'
+import { creditFor } from './focusCredit'
 import { useData } from './DataContext'
 import {
   clampFocusMinutes,
@@ -22,23 +25,14 @@ import { burstAt } from '../features/rewards/celebrate'
 import { hapticSuccess, hapticTap } from '../lib/haptics'
 import { soundscape, type SoundscapeType } from '../lib/soundscape'
 
-/**
- * 全局专注引擎（修复 P0 #1 / #2，P1 #6 / #7，P2 #22，并升级支持心流正向计时 + 离线白噪音）：
- * - 暂停状态关闭弹窗绝对保留 localStorage 持久化（P0 #1）
- * - 结算/提前结算校验 taskId 未删除未归档，reset/import/rollback 立即清空专注态（P0 #2）
- * - done 态归属严格读取 done.taskTitle，切换新任务自动清理旧 done（P1 #6）
- * - start() 同步加锁、通知权限非阻塞申请；pause() 遇 0s 自动结算（P1 #7）
- * - addFocusSession 落库失败不抹除持久化；移除冗余 secondsLeft 状态（P2 #22）
- */
-
-const FOCUS_ACTIVE_KEY = 'xiaochengjiu/focus/active'
 const FOCUS_DONE_NOTIFICATION_ID = 2002
 
 export type FocusStatus = 'idle' | 'running' | 'paused' | 'done'
 export type TimerDisplayStyle = 'exact' | 'approx' | 'percent'
 
 export interface FocusDoneResult {
-  sessionId: string | null
+  sessionId: string
+  date: string
   minutes: number
   mode: FocusMode
   earnedBreakMinutes: number
@@ -90,15 +84,6 @@ interface FocusContextValue {
 
 const FocusContext = createContext<FocusContextValue | null | undefined>(undefined)
 
-function persist(a: PersistedFocus | null) {
-  try {
-    if (a) localStorage.setItem(FOCUS_ACTIVE_KEY, JSON.stringify(a))
-    else localStorage.removeItem(FOCUS_ACTIVE_KEY)
-  } catch {
-    /* 存储异常不阻断主流程 */
-  }
-}
-
 async function scheduleNative(target: number, taskTitle: string | null, minutes: number) {
   if (!Capacitor.isNativePlatform()) return
   if (!Number.isFinite(target) || target <= Date.now()) return
@@ -145,9 +130,11 @@ export function FocusProvider({ children }: { children: ReactNode }) {
   const [tick, forceTick] = useState(0)
   const activeRef = useRef<PersistedFocus | null>(null)
   const settledRef = useRef(false)
-  const hydratedRef = useRef(false)
-
-  activeRef.current = active
+  const rawRef = useRef<string | null>(null)
+  const epoch = useRef('')
+  const ready = ctx?.ready
+  const notify = ctx?.notify
+  const retryAt = useRef(0)
 
   const setSound = useCallback((next: SoundscapeType) => {
     const applied = soundscape.setSound(next)
@@ -159,94 +146,156 @@ export function FocusProvider({ children }: { children: ReactNode }) {
     setSoundState('off')
   }, [])
 
-  // 响应全局数据重置 / 导入 / 回退 / 删除任务（修复 P0 #2）
-  useEffect(() => {
-    const onDataReset = () => {
-      activeRef.current = null
-      settledRef.current = false
-      setActive(null)
+  const install = useCallback((session: PersistedFocus | null, raw: string | null) => {
+    rawRef.current = raw
+    activeRef.current = session
+    retryAt.current = 0
+    setActive(session)
+    if (session) {
+      setDone(null)
+      setMinutes(session.minutes)
+      setModeState(session.mode ?? 'pomodoro')
+      if (session.mode === 'flowtime') setDisplayStyle(prev => prev === 'percent' ? 'exact' : prev)
+    }
+    if (session?.status !== 'running') stopAmbient()
+  }, [stopAmbient])
+
+  // 旧版会话在锁内只分配一次 ID。跨标签变更与冷启动走同一条恢复路径。
+  const refresh = useCallback(() => withWriteLock(() => {
+    const raw = localStorage.getItem(FOCUS_ACTIVE_KEY)
+    const main = localStorage.getItem(STORAGE_KEY)
+    const currentEpoch = dataEpoch(main)
+    if (currentEpoch !== epoch.current) {
+      epoch.current = currentEpoch
       setDone(null)
       setModalTask(null)
       setModalOpen(false)
-      persist(null)
+    }
+    if (raw === rawRef.current && !raw) return
+    if (!raw) return install(null, null)
+    let value: unknown
+    try { value = JSON.parse(raw) } catch { value = null }
+    const result = sanitizePersistedFocus(value)
+    if (result.kind === 'invalid' || result.session.epoch !== currentEpoch) {
+      install(null, null)
+      localStorage.removeItem(FOCUS_ACTIVE_KEY)
       void cancelNative()
-      stopAmbient()
+      notify?.('上次专注状态已失效，已重置')
+      return
+    }
+    const session = result.session
+    if (raw === rawRef.current) return
+    // 主记录写入后、活跃键清除前若进程中断，重启只清理残留状态。
+    if (session.sessionId && main && JSON.parse(main).focusSessions?.some(
+      (item: { id: string }) => item?.id === session.sessionId,
+    )) {
+      install(null, null)
+      localStorage.removeItem(FOCUS_ACTIVE_KEY)
+      void cancelNative()
+      return
+    }
+    if (!session.sessionId) {
+      session.sessionId = uid()
+      localStorage.setItem(FOCUS_ACTIVE_KEY, JSON.stringify(session))
+    }
+    const saved = localStorage.getItem(FOCUS_ACTIVE_KEY)
+    install(session, saved)
+    if (result.kind === 'running' && session.targetEndTime) {
+      void scheduleNative(session.targetEndTime, session.taskTitle, session.minutes)
+    }
+  }).catch(() => notify?.('无法读取或恢复专注计时，请检查本地存储。')), [install, notify])
+
+  // 仅允许修改自己看到的那一版会话，落盘失败时保留原有状态。
+  const change = useCallback(async (prior: PersistedFocus | null, next: PersistedFocus | null) => {
+    const expected = rawRef.current
+    try {
+      const ok = await withWriteLock(() => {
+        if (settledRef.current || prior !== activeRef.current ||
+            expected !== localStorage.getItem(FOCUS_ACTIVE_KEY) ||
+            epoch.current !== dataEpoch(localStorage.getItem(STORAGE_KEY))) return false
+        const raw = next ? JSON.stringify(next) : null
+        if (raw) localStorage.setItem(FOCUS_ACTIVE_KEY, raw)
+        else localStorage.removeItem(FOCUS_ACTIVE_KEY)
+        install(next, raw)
+        return true
+      })
+      if (!ok) await refresh()
+      return ok
+    } catch {
+      notify?.('计时状态保存失败，请检查本地存储后重试。')
+      return false
+    }
+  }, [install, notify, refresh])
+
+  useEffect(() => {
+    if (!ready) return
+    const sync = () => { void refresh() }
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === FOCUS_ACTIVE_KEY || e.key === STORAGE_KEY) sync()
+    }
+    const reset = () => {
+      install(null, null)
+      setDone(null)
+      setModalTask(null)
+      setModalOpen(false)
+      void cancelNative()
+      sync()
     }
     const onTaskDeleted = (event: Event) => {
-      const deletedId = (event as CustomEvent<{ taskId?: string }>).detail?.taskId
-      if (!deletedId) return
+      const id = (event as CustomEvent).detail?.taskId
       const a = activeRef.current
-      if (a && a.taskId === deletedId) {
-        const cleaned: PersistedFocus = { ...a, taskId: null, alsoCheckIn: false }
-        activeRef.current = cleaned
-        setActive(cleaned)
-        persist(cleaned)
-      }
-      setModalTask((prev) => (prev?.id === deletedId ? null : prev))
-      setDone((prev) => (prev && prev.taskId === deletedId ? { ...prev, taskId: null } : prev))
+      if (a && a.taskId === id) void change(a, { ...a, taskId: null, alsoCheckIn: false })
+      setModalTask(prev => prev?.id === id ? null : prev)
+      setDone(prev => prev && prev.taskId === id ? { ...prev, taskId: null } : prev)
     }
-    window.addEventListener('xcj:data-reset', onDataReset)
+    sync()
+    window.addEventListener('storage', onStorage)
+    window.addEventListener('pageshow', sync)
+    window.addEventListener('xcj:data-reset', reset)
     window.addEventListener('xcj:task-deleted', onTaskDeleted)
     return () => {
-      window.removeEventListener('xcj:data-reset', onDataReset)
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener('pageshow', sync)
+      window.removeEventListener('xcj:data-reset', reset)
       window.removeEventListener('xcj:task-deleted', onTaskDeleted)
     }
-  }, [stopAmbient])
+  }, [ready, change, install, refresh])
 
   /** 结算：先可靠落库，校验 taskId 存活且未归档，成功后清持久化（修复 P0 #2 & P2 #22） */
   const settle = useCallback(
-    async (opts: { auto: boolean; viaRecovery?: boolean; stale?: boolean; session?: PersistedFocus }) => {
-      if (settledRef.current) return false
-      const a = opts.session ?? activeRef.current
-      if (!a || !ctx) return false
+    async (auto: boolean) => {
+      const a = activeRef.current
+      const raw = rawRef.current
+      if (!ctx || !a || !raw || settledRef.current || (auto && Date.now() < retryAt.current)) return false
+      const credit = creditFor(a, auto)
+      if (!credit) return false
       settledRef.current = true
-
-      const sessionMode: FocusMode = a.mode === 'flowtime' ? 'flowtime' : 'pomodoro'
-      const safeMinutes = clampFocusMinutes(a.minutes)
-      const liveTask = a.taskId ? ctx.data.tasks.find((t) => t.id === a.taskId && !t.archived) : undefined
-
-      const sessionId = await ctx.addFocusSession({
-        taskId: liveTask?.id,
-        taskTitle: liveTask?.title ?? a.taskTitle ?? '自由专注',
-        minutes: safeMinutes,
-        date: ctx.today,
-        mode: sessionMode,
-        category: liveTask?.category,
-      })
-
-      if (!sessionId) {
-        // 落库失败不丢失会话，允许重试
-        settledRef.current = false
+      const ok = await ctx.addFocusSession(credit, raw)
+      settledRef.current = false
+      if (!ok) {
+        retryAt.current = Date.now() + 15000
+        await refresh()
         return false
       }
-
-      let checkedIn = false
-      if (liveTask) {
-        const alreadyDone = ctx.data.checkIns.some(
-          (c) => c.taskId === liveTask.id && c.date === ctx.today && c.status !== 'skipped',
-        )
-        if (alreadyDone) {
-          checkedIn = true
-        } else if (a.alsoCheckIn) {
-          const toggleRes = await ctx.toggleCheckIn(liveTask.id, ctx.today)
-          checkedIn = toggleRes === 'added'
-        }
-      }
-
-      persist(null)
-      activeRef.current = null
-      setActive(null)
+      if (activeRef.current !== a) return true
+      install(null, null)
+      const liveTask = ctx.data.tasks.find(t => t.id === credit.taskId && !t.archived)
+      const checkedIn = !!liveTask && (a.alsoCheckIn || ctx.data.checkIns.some(
+        c => c.taskId === liveTask.id && c.date === credit.date && c.status !== 'skipped',
+      ))
+      const safeMinutes = credit.minutes
+      const stale = Date.now() - credit.completedAt > 60000
       void cancelNative()
       stopAmbient()
 
-      if (!opts.stale) {
+      if (!stale) {
         hapticSuccess()
         soundscape.playChime()
         burstAt(window.innerWidth / 2, window.innerHeight / 2)
       }
 
       if (
-        !opts.stale &&
+        !stale &&
         !Capacitor.isNativePlatform() &&
         typeof window !== 'undefined' &&
         'Notification' in window &&
@@ -265,26 +314,21 @@ export function FocusProvider({ children }: { children: ReactNode }) {
 
       setMinutes(safeMinutes)
       setDone({
-        sessionId,
+        sessionId: credit.id,
+        date: credit.date,
         minutes: safeMinutes,
-        mode: sessionMode,
+        mode: credit.mode ?? 'pomodoro',
         earnedBreakMinutes: Math.max(1, Math.round(safeMinutes / 5)),
         taskId: liveTask?.id ?? null,
         taskTitle: liveTask?.title ?? a.taskTitle,
         checkedIn,
-        auto: opts.auto,
+        auto,
       })
 
-      if (opts.stale) {
-        ctx.notify(`发现一次较早前的 ${safeMinutes} 分钟专注尚未收尾，已为你温和补记入账`)
-      } else if (opts.viaRecovery) {
-        ctx.notify(`你在离开期间完成了一次 ${safeMinutes} 分钟专注，已自动记入今日成就`)
-      } else {
-        ctx.notify(`达成 ${safeMinutes} 分钟静心专注！`)
-      }
+      ctx.notify(stale ? `已补记 ${credit.date} 的 ${safeMinutes} 分钟专注` : `已完成 ${safeMinutes} 分钟专注`)
       return true
     },
-    [ctx, stopAmbient],
+    [ctx, install, refresh, stopAmbient],
   )
 
   // 挂钟计时循环：每秒刷新 tick；pomodoro 归零或 flowtime 达 180m 上限自动结算
@@ -297,11 +341,11 @@ export function FocusProvider({ children }: { children: ReactNode }) {
       if (a.mode === 'flowtime') {
         const elapsed = a.startedAt ? Math.max(0, Math.floor((Date.now() - a.startedAt) / 1000)) : 0
         if (elapsed >= MAX_FOCUS_MINUTES * 60) {
-          void settle({ auto: true, session: { ...a, minutes: MAX_FOCUS_MINUTES } })
+          void settle(true)
         }
       } else if (a.targetEndTime) {
         const remaining = Math.max(0, Math.ceil((a.targetEndTime - Date.now()) / 1000))
-        if (remaining <= 0) void settle({ auto: true })
+        if (remaining <= 0) void settle(true)
       }
     }
     tickFn()
@@ -315,71 +359,6 @@ export function FocusProvider({ children }: { children: ReactNode }) {
       document.removeEventListener('visibilitychange', onVis)
     }
   }, [active, settle])
-
-  // 启动恢复：App 重启后按持久化状态恢复 running / paused 或补结算
-  useEffect(() => {
-    if (!ctx || !ctx.ready || hydratedRef.current) return
-    hydratedRef.current = true
-    let raw: string | null = null
-    try {
-      raw = localStorage.getItem(FOCUS_ACTIVE_KEY)
-    } catch {
-      return
-    }
-    if (!raw) return
-    try {
-      const parsed = JSON.parse(raw) as unknown
-      const result = sanitizePersistedFocus(parsed)
-      if (result.kind === 'running') {
-        activeRef.current = result.session
-        setActive(result.session)
-        const restoredMode = result.session.mode ?? 'pomodoro'
-        setModeState(restoredMode)
-        if (restoredMode === 'flowtime') {
-          setDisplayStyle((prev) => (prev === 'percent' ? 'exact' : prev))
-        }
-        setMinutes(result.session.minutes)
-        if (restoredMode !== 'flowtime' && result.session.targetEndTime) {
-          void scheduleNative(
-            result.session.targetEndTime,
-            result.session.taskTitle,
-            result.session.minutes,
-          )
-          const remainMin = Math.max(1, Math.ceil(result.secondsLeft / 60))
-          ctx.notify(`已为你接续专注计时，还剩 ${remainMin} 分钟`)
-        } else {
-          ctx.notify('已为你接续心流专注计时')
-        }
-        return
-      }
-      if (result.kind === 'paused') {
-        activeRef.current = result.session
-        setActive(result.session)
-        const restoredMode = result.session.mode ?? 'pomodoro'
-        setModeState(restoredMode)
-        if (restoredMode === 'flowtime') {
-          setDisplayStyle((prev) => (prev === 'percent' ? 'exact' : prev))
-        }
-        setMinutes(result.session.minutes)
-        return
-      }
-      if (result.kind === 'settle-recovered') {
-        void settle({ auto: true, viaRecovery: true, session: result.session })
-        return
-      }
-      if (result.kind === 'settle-stale') {
-        void settle({ auto: true, viaRecovery: true, stale: true, session: result.session })
-        return
-      }
-      persist(null)
-      void cancelNative()
-      ctx.notify('上次专注计时状态异常，已为你自动重置')
-    } catch {
-      persist(null)
-      void cancelNative()
-      ctx.notify('上次专注计时状态异常，已为你自动重置')
-    }
-  }, [ctx, settle])
 
   /** 开始专注（修复 P1 #7：同步锁定状态并先落盘，通知权限非阻塞请求避免竞态） */
   const start = useCallback(async () => {
@@ -411,12 +390,9 @@ export function FocusProvider({ children }: { children: ReactNode }) {
             alsoCheckIn,
           }
 
-    activeRef.current = next
-    settledRef.current = false
-    setDone(null)
-    setActive(next)
-    setMinutes(safeMinutes)
-    persist(next)
+    next.sessionId = uid()
+    next.epoch = epoch.current
+    if (!await change(null, next)) return
     hapticTap()
 
     if (next.mode !== 'flowtime' && next.targetEndTime) {
@@ -436,23 +412,25 @@ export function FocusProvider({ children }: { children: ReactNode }) {
         /* ignore */
       }
     }
-  }, [minutes, mode, modalTask, alsoCheckIn])
+  }, [minutes, mode, modalTask, alsoCheckIn, change])
 
   /** 暂停专注（修复 P1 #7：倒计时剩余 0s 时直接触发结算，杜绝保存 remainingAtPause: 0） */
-  const pause = useCallback(() => {
+  const pause = useCallback(async () => {
     const a = activeRef.current
     if (!a || a.status !== 'running') return
     if (a.mode === 'flowtime') {
       const elapsed = a.startedAt ? Math.max(0, Math.floor((Date.now() - a.startedAt) / 1000)) : 0
+      if (elapsed >= MAX_FOCUS_MINUTES * 60) {
+        void settle(true)
+        return
+      }
       const next: PersistedFocus = {
         ...a,
         status: 'paused',
         startedAt: null,
         elapsedAtPause: elapsed,
       }
-      activeRef.current = next
-      setActive(next)
-      persist(next)
+      if (!await change(a, next)) return
       stopAmbient()
       hapticTap()
       return
@@ -460,17 +438,15 @@ export function FocusProvider({ children }: { children: ReactNode }) {
     if (!a.targetEndTime) return
     const remaining = Math.max(0, Math.ceil((a.targetEndTime - Date.now()) / 1000))
     if (remaining <= 0) {
-      void settle({ auto: true })
+      void settle(true)
       return
     }
     const next: PersistedFocus = { ...a, status: 'paused', targetEndTime: null, remainingAtPause: remaining }
-    activeRef.current = next
-    setActive(next)
-    persist(next)
+    if (!await change(a, next)) return
     void cancelNative()
     stopAmbient()
     hapticTap()
-  }, [settle, stopAmbient])
+  }, [settle, stopAmbient, change])
 
   const resume = useCallback(async () => {
     const a = activeRef.current
@@ -483,16 +459,14 @@ export function FocusProvider({ children }: { children: ReactNode }) {
         startedAt: Date.now() - elapsed * 1000,
         elapsedAtPause: null,
       }
-      activeRef.current = next
-      setActive(next)
-      persist(next)
+      if (!await change(a, next)) return
       hapticTap()
       return
     }
     const safeMinutes = clampFocusMinutes(a.minutes)
     const rawRemaining = a.remainingAtPause
     if (typeof rawRemaining === 'number' && rawRemaining <= 0) {
-      void settle({ auto: true })
+      void settle(true)
       return
     }
     const base =
@@ -506,108 +480,20 @@ export function FocusProvider({ children }: { children: ReactNode }) {
       targetEndTime: Date.now() + base * 1000,
       remainingAtPause: null,
     }
-    activeRef.current = next
-    setActive(next)
-    setMinutes(safeMinutes)
-    persist(next)
+    if (!await change(a, next)) return
     hapticTap()
     void scheduleNative(next.targetEndTime as number, next.taskTitle, next.minutes)
-  }, [settle])
+  }, [settle, change])
 
-  const reset = useCallback(() => {
-    const safeMinutes = clampFocusMinutes(minutes)
-    activeRef.current = null
-    settledRef.current = false
-    setActive(null)
-    setMinutes(safeMinutes)
-    persist(null)
-    void cancelNative()
-    stopAmbient()
-  }, [minutes, stopAmbient])
+  const reset = useCallback(async () => {
+    if (await change(activeRef.current, null)) void cancelNative()
+  }, [change])
 
-  /** 提前结算（番茄暂停或心流任意时刻满足 ≥ 1 分钟时结算） */
-  const completeEarly = useCallback(async () => {
-    if (settledRef.current) return false
-    const a = activeRef.current
-    if (!a || !ctx) return false
-    settledRef.current = true
-
-    const sessionMode: FocusMode = a.mode === 'flowtime' ? 'flowtime' : 'pomodoro'
-    let elapsed = 0
-    if (sessionMode === 'flowtime') {
-      elapsed =
-        a.status === 'running' && a.startedAt
-          ? Math.max(0, Math.floor((Date.now() - a.startedAt) / 1000))
-          : typeof a.elapsedAtPause === 'number' && Number.isFinite(a.elapsedAtPause)
-            ? Math.max(0, a.elapsedAtPause)
-            : 0
-    } else {
-      const safeMinutes = clampFocusMinutes(a.minutes)
-      const total = safeMinutes * 60
-      const remaining =
-        a.status === 'running' && a.targetEndTime
-          ? Math.max(0, Math.ceil((a.targetEndTime - Date.now()) / 1000))
-          : typeof a.remainingAtPause === 'number' && Number.isFinite(a.remainingAtPause)
-            ? Math.max(0, a.remainingAtPause)
-            : 0
-      elapsed = Math.max(0, total - remaining)
-    }
-
-    const elapsedMin = clampFocusMinutes(Math.max(1, Math.round(elapsed / 60)), 1)
-    const liveTask = a.taskId ? ctx.data.tasks.find((t) => t.id === a.taskId && !t.archived) : undefined
-
-    const sessionId = await ctx.addFocusSession({
-      taskId: liveTask?.id,
-      taskTitle: liveTask?.title ?? a.taskTitle ?? '自由专注',
-      minutes: elapsedMin,
-      date: ctx.today,
-      mode: sessionMode,
-      category: liveTask?.category,
-    })
-    if (!sessionId) {
-      settledRef.current = false
-      return false
-    }
-
-    let checkedIn = false
-    if (liveTask) {
-      const alreadyDone = ctx.data.checkIns.some(
-        (c) => c.taskId === liveTask.id && c.date === ctx.today && c.status !== 'skipped',
-      )
-      if (alreadyDone) {
-        checkedIn = true
-      } else if (a.alsoCheckIn) {
-        const res = await ctx.toggleCheckIn(liveTask.id, ctx.today)
-        checkedIn = res === 'added'
-      }
-    }
-
-    persist(null)
-    activeRef.current = null
-    setActive(null)
-    void cancelNative()
-    stopAmbient()
-    burstAt(window.innerWidth / 2, window.innerHeight / 2)
-    hapticSuccess()
-    soundscape.playChime()
-    ctx.notify(`已完成 ${elapsedMin} 分钟专注`)
-    setDone({
-      sessionId,
-      minutes: elapsedMin,
-      mode: sessionMode,
-      earnedBreakMinutes: Math.max(1, Math.round(elapsedMin / 5)),
-      taskId: liveTask?.id ?? null,
-      taskTitle: liveTask?.title ?? a.taskTitle,
-      checkedIn,
-      auto: false,
-    })
-    return true
-  }, [ctx, stopAmbient])
+  const completeEarly = useCallback(() => settle(false), [settle])
 
   /** 仅收尾 done 状态，绝不触碰运行中或已暂停的 active 持久化（修复 P0 #1） */
   const acknowledgeDone = useCallback(() => {
     setDone(null)
-    settledRef.current = false
   }, [])
 
   const saveDoneReflection = useCallback(
@@ -622,15 +508,7 @@ export function FocusProvider({ children }: { children: ReactNode }) {
 
   const checkInDoneTask = useCallback(async () => {
     if (!ctx || !done?.taskId) return false
-    const alreadyDone = ctx.data.checkIns.some(
-      (c) => c.taskId === done.taskId && c.date === ctx.today && c.status !== 'skipped',
-    )
-    if (alreadyDone) {
-      setDone((prev) => (prev ? { ...prev, checkedIn: true } : prev))
-      return true
-    }
-    const res = await ctx.toggleCheckIn(done.taskId, ctx.today)
-    if (res === 'added') {
+    if (await ctx.ensureFocusCheckIn(done.taskId, done.date, done.sessionId)) {
       hapticSuccess()
       setDone((prev) => (prev ? { ...prev, checkedIn: true } : prev))
       ctx.notify(`已同步为「${done.taskTitle ?? '任务'}」打卡`)
@@ -660,7 +538,6 @@ export function FocusProvider({ children }: { children: ReactNode }) {
   const openModal = useCallback((task: { id: string; title: string } | null) => {
     if (task !== null) {
       setDone(null)
-      settledRef.current = false
     }
     setModalTask(task)
     setModalOpen(true)
@@ -670,19 +547,13 @@ export function FocusProvider({ children }: { children: ReactNode }) {
   const closeModal = useCallback(() => {
     setModalOpen(false)
     setDone(null)
-    settledRef.current = false
   }, [])
 
   const setAlsoCheckInValue = useCallback((v: boolean) => {
-    setAlsoCheckIn(v)
     const a = activeRef.current
-    if (a) {
-      const next = { ...a, alsoCheckIn: v }
-      activeRef.current = next
-      setActive(next)
-      persist(next)
-    }
-  }, [])
+    if (a) void change(a, { ...a, alsoCheckIn: v })
+    else setAlsoCheckIn(v)
+  }, [change])
 
   const focus: FocusSnapshot = useMemo(() => {
     const safeMinutes = clampFocusMinutes(minutes)
@@ -699,7 +570,7 @@ export function FocusProvider({ children }: { children: ReactNode }) {
     } else if (active?.status === 'running') {
       status = 'running'
       if (currentMode === 'flowtime') {
-        nextElapsed = active.startedAt ? Math.max(0, Math.floor((Date.now() - active.startedAt) / 1000)) : 0
+        nextElapsed = active.startedAt ? Math.min(MAX_FOCUS_MINUTES * 60, Math.max(0, Math.floor((Date.now() - active.startedAt) / 1000))) : 0
         nextSecondsLeft = 0
       } else {
         nextSecondsLeft = active.targetEndTime
@@ -722,8 +593,8 @@ export function FocusProvider({ children }: { children: ReactNode }) {
     }
 
     // 修复 P1 #6：done 状态优先展示 done.taskId / done.taskTitle
-    const resolvedTaskId = done ? done.taskId : (active?.taskId ?? modalTask?.id ?? null)
-    const resolvedTaskTitle = done ? done.taskTitle : (active?.taskTitle ?? modalTask?.title ?? null)
+    const resolvedTaskId = done ? done.taskId : (active ? active.taskId : modalTask?.id ?? null)
+    const resolvedTaskTitle = done ? done.taskTitle : (active ? active.taskTitle : modalTask?.title ?? null)
 
     return {
       status,
