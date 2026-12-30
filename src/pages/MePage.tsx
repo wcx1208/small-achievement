@@ -906,9 +906,11 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
                       className="h-12 w-12 rounded-2xl object-cover shadow-sm"
                     />
                   ) : (
-                    <div className="grid h-12 w-12 place-items-center rounded-2xl bg-gradient-to-br from-[#FF8A4C] to-[#EA580C] text-xl font-bold text-white shadow-sm">
-                      成
-                    </div>
+                    <img
+                      src="./pwa-192x192.png"
+                      alt="默认图标"
+                      className="h-12 w-12 rounded-2xl object-cover shadow-sm"
+                    />
                   )}
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-semibold text-[var(--text-primary)]">头像与 512px 图标</p>
