@@ -1,8 +1,8 @@
 // 每个部署目录独立缓存。安装失败时继续由上一版服务，不接管半成品。
 const scope = self.registration.scope
 const prefix = 'xcj:' + encodeURIComponent(scope) + ':'
-const cacheName = prefix + '1.13.0-db4b3fe7c699542f'
-const files = ["apple-touch-icon.png","assets/index-B-dCMDue.js","assets/index-C5yfHlaf.js","assets/index-DPzKCNAz.css","assets/index-uWqnzKIG.js","assets/web-7CUtRmj0.js","assets/web-BJ5rmrO2.js","assets/web-CKAtNeXC.js","assets/web-CTpGzCCm.js","assets/web-D0H-ms7o.js","assets/web-DeW4wBEv.js","favicon.svg","index.html","manifest.webmanifest","pwa-192x192.png","pwa-512x512.png","wallpapers/blossom.webp","wallpapers/lanternight.webp","wallpapers/neonpaws.webp","wallpapers/starwish.webp"]
+const cacheName = prefix + '1.13.1-859d8ef6aacc79ab'
+const files = ["apple-touch-icon.png","assets/index-D7caREyw.js","assets/index-DPzKCNAz.css","assets/index-hRgQJxQ-.js","assets/index-lhwBIfTk.js","assets/web-BFzlYEio.js","assets/web-Ba6UwI97.js","assets/web-CQipgO5V.js","assets/web-CVIMCWuh.js","assets/web-wDJ_r-sL.js","assets/web-wwtj3AA2.js","favicon.svg","index.html","manifest.webmanifest","pwa-192x192.png","pwa-512x512-maskable.png","pwa-512x512.png","wallpapers/blossom.webp","wallpapers/lanternight.webp","wallpapers/neonpaws.webp","wallpapers/starwish.webp"]
 const urls = new Set(files.map(file => new URL(file, scope).href))
 const index = new URL('index.html', scope).href
 
