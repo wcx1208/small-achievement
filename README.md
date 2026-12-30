@@ -23,7 +23,7 @@
 <p>
   <a href="https://wcx1208.github.io/small-achievement/"><strong>🌐 在线体验网页版（PWA）</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/wcx1208/small-achievement/releases/latest"><strong>📦 下载 Android APK（v1.12.0）</strong></a>
+  <a href="https://github.com/wcx1208/small-achievement/releases/latest"><strong>📦 下载 Android APK（v1.13.0）</strong></a>
   &nbsp;·&nbsp;
   <a href="#-%E7%95%8C%E9%9D%A2%E9%A2%84%E8%A7%88"><strong>📱 界面预览</strong></a>
   &nbsp;·&nbsp;
@@ -137,7 +137,7 @@
 ## 📥 快速安装与使用
 
 ### 📱 Android 客户端（推荐）
-前往 [**Releases**](https://github.com/wcx1208/small-achievement/releases/latest) 下载最新的 `xiaochengjiu-v1.12.0.apk`（正式签名，可直接覆盖升级保留本机全部记录）。
+前往 [**Releases**](https://github.com/wcx1208/small-achievement/releases/latest) 下载最新的 `xiaochengjiu-v1.13.0.apk`（正式签名，可直接覆盖升级保留本机全部记录）。
 
 ### 🌐 网页版（PWA 离线安装）
 手机或桌面浏览器访问：[**https://wcx1208.github.io/small-achievement/**](https://wcx1208.github.io/small-achievement/)  
