@@ -69,7 +69,7 @@ public class WidgetProvider extends AppWidgetProvider {
                 views.setProgressBar(R.id.widget_bar, 100, Math.round(completed * 100f / total), false);
             }
             // 点小组件任意位置打开应用
-            Intent intent = new Intent(context, MainActivity.class);
+            Intent intent = new Intent(context, AppHostActivity.class);
             PendingIntent pi = PendingIntent.getActivity(
                     context, 0, intent,
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);

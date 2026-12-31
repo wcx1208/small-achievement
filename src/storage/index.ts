@@ -1,5 +1,6 @@
 import type {
   AppData,
+  AppIconPreset,
   AppSettings,
   Badge,
   CheckIn,
@@ -14,12 +15,18 @@ import type {
   ThemeMode,
   Wallpaper,
 } from '../data/types'
+import { IDB_WALLPAPER_REF, isIdbWallpaperRef } from './mediaStore'
 import { BADGE_MAP } from '../data/badges'
 import { NOTE_COLORS, TASK_CATEGORIES, findPreset } from '../data/presets'
 import { dateAt, isValidDateKey, todayStr } from '../lib/date'
 import { MAX_WATER_CUPS } from '../lib/stats'
 import { mergeTags } from '../lib/tags'
 import { uid } from '../lib/uid'
+import {
+  normalizeLongGoals,
+  normalizePlans,
+  validatePlanBackupCollections,
+} from '../features/plan/planLogic'
 
 /**
  * 独立存储模块：整个 App 的所有数据读写都必须经过这里。
@@ -33,9 +40,16 @@ const CORRUPT_KEY = 'xiaochengjiu/data/corrupt'
 export const FOCUS_ACTIVE_KEY = 'xiaochengjiu/focus/active'
 const DATA_VERSION = 1
 const MAX_WALLPAPER_DATA_URL = 1_200_000
+export const MAX_BACKUP_WALLPAPER_DATA_URL = 28_000_000
 export const MAX_ICON_DATA_URL = 800_000
 const SNAPSHOT_STRIP_THRESHOLD_BYTES = 800 * 1024
 const QUOTA_BYTES = 5 * 1024 * 1024
+
+function asAppIconPreset(value: unknown): AppIconPreset | undefined {
+  return value === 'default' || value === 'sunrise' || value === 'aurora' || value === 'moonlight'
+    ? value
+    : undefined
+}
 
 export interface LoadResult {
   data: AppData
@@ -51,6 +65,8 @@ export interface PreImportSnapshotMeta {
   moodLogsCount: number
   notesCount: number
   focusCount: number
+  plansCount?: number
+  longGoalsCount?: number
   strippedMedia?: boolean
 }
 
@@ -157,11 +173,14 @@ export function defaultSettings(): AppSettings {
 function normalizeWallpaper(value: unknown): Wallpaper {
   if (isRecord(value)) {
     if (value.type === 'image') {
+      const opacity = typeof value.opacity === 'number' && Number.isFinite(value.opacity)
+        ? Math.min(1, Math.max(0.3, value.opacity))
+        : 1
+      if (isIdbWallpaperRef(value.value)) {
+        return { type: 'image', value: value.value, opacity }
+      }
       const url = asText(value.value, MAX_WALLPAPER_DATA_URL + 1)
       if (url.startsWith('data:image/') && url.length <= MAX_WALLPAPER_DATA_URL) {
-        const opacity = typeof value.opacity === 'number' && Number.isFinite(value.opacity)
-          ? Math.min(1, Math.max(0.3, value.opacity))
-          : 1
         return { type: 'image', value: url, opacity }
       }
     }
@@ -170,6 +189,41 @@ function normalizeWallpaper(value: unknown): Wallpaper {
     }
   }
   return { type: 'preset', value: 'sunrise' }
+}
+
+/**
+ * 从导入的原始备份 JSON 中分离高清壁纸 dataURL（避免超出 localStorage 5MB 限额），
+ * 调用方先将 wallpaperDataUrl 写入 IndexedDB，再把 `idb://wallpaper` 提交给 normalizeBackup。
+ */
+export function extractBackupWallpaper(raw: unknown): {
+  sanitized: unknown
+  wallpaperDataUrl?: string
+  wallpaperOpacity?: number
+} {
+  if (!isRecord(raw)) return { sanitized: raw }
+  const isWrapped = isRecord(raw.data) && Array.isArray((raw.data as Record<string, unknown>).tasks)
+  const payload = isWrapped ? (raw.data as Record<string, unknown>) : raw
+  const settings = isRecord(payload.settings) ? payload.settings : null
+  const wp = settings && isRecord(settings.wallpaper) ? settings.wallpaper : null
+  if (!wp || wp.type !== 'image' || typeof wp.value !== 'string') {
+    return { sanitized: raw }
+  }
+  if (!wp.value.startsWith('data:image/')) return { sanitized: raw }
+  const opacity = typeof wp.opacity === 'number' && Number.isFinite(wp.opacity)
+    ? Math.min(1, Math.max(0.3, wp.opacity))
+    : 1
+  if (wp.value.length > MAX_BACKUP_WALLPAPER_DATA_URL) {
+    const nextSettings = { ...settings, wallpaper: { type: 'preset', value: 'sunrise' } }
+    const nextPayload = { ...payload, settings: nextSettings }
+    return { sanitized: isWrapped ? { ...raw, data: nextPayload } : nextPayload }
+  }
+  const nextSettings = { ...settings, wallpaper: { type: 'image', value: IDB_WALLPAPER_REF, opacity } }
+  const nextPayload = { ...payload, settings: nextSettings }
+  return {
+    sanitized: isWrapped ? { ...raw, data: nextPayload } : nextPayload,
+    wallpaperDataUrl: wp.value,
+    wallpaperOpacity: opacity,
+  }
 }
 
 function normalizeSettings(value: unknown): AppSettings {
@@ -201,6 +255,10 @@ function normalizeSettings(value: unknown): AppSettings {
   }
   if (typeof raw.showFiveDayStrip === 'boolean') {
     settings.showFiveDayStrip = raw.showFiveDayStrip
+  }
+  const iconPreset = asAppIconPreset(raw.appIconPreset)
+  if (iconPreset) {
+    settings.appIconPreset = iconPreset
   }
   const icon = asText(raw.customIcon, MAX_ICON_DATA_URL + 1)
   if (icon.startsWith('data:image/') && icon.length <= MAX_ICON_DATA_URL) settings.customIcon = icon
@@ -414,6 +472,10 @@ export function normalizeData(value: unknown): AppData {
     }
   }
 
+  const longGoals = normalizeLongGoals(raw.longGoals, now)
+  const validGoalIds = new Set(longGoals.map((g) => g.id))
+  const plans = normalizePlans(raw.plans, validGoalIds, now)
+
   return {
     version: DATA_VERSION,
     tasks,
@@ -424,6 +486,8 @@ export function normalizeData(value: unknown): AppData {
     notes,
     focusSessions,
     waterLogs,
+    plans,
+    longGoals,
     settings: normalizeSettings(raw.settings),
   }
 }
@@ -439,17 +503,20 @@ export function emptyData(settings: AppSettings = defaultSettings()): AppData {
     notes: [],
     focusSessions: [],
     waterLogs: {},
+    plans: [],
+    longGoals: [],
     settings,
   }
 }
 
 function recordCount(data: AppData): number {
   return data.tasks.length + data.checkIns.length + data.moodLogs.length +
-    data.badges.length + data.diaries.length + data.notes.length + (data.focusSessions?.length ?? 0)
+    data.badges.length + data.diaries.length + data.notes.length +
+    (data.focusSessions?.length ?? 0) + (data.plans?.length ?? 0) + (data.longGoals?.length ?? 0)
 }
 
 function rawRecordCount(raw: Record<string, unknown>): number {
-  return ['tasks', 'checkIns', 'moodLogs', 'badges', 'diaries', 'notes', 'focusSessions'].reduce((sum, key) => {
+  return ['tasks', 'checkIns', 'moodLogs', 'badges', 'diaries', 'notes', 'focusSessions', 'plans', 'longGoals'].reduce((sum, key) => {
     const value = raw[key]
     return sum + (Array.isArray(value) ? value.length : 0)
   }, 0)
@@ -509,6 +576,8 @@ function validateBackupBeforeNormalize(payload: Record<string, unknown>) {
       }
     }
   }
+
+  validatePlanBackupCollections(payload)
 }
 
 /** 导入前预检：兼容 {app,schema,data} 外壳，严格校验脏日期与非法时间戳 */
@@ -532,14 +601,18 @@ export function normalizeBackup(value: unknown): AppData {
   return normalized
 }
 
+function isEmbeddedWallpaper(wallpaper: Wallpaper): boolean {
+  return wallpaper.type === 'image' && !isIdbWallpaperRef(wallpaper.value)
+}
+
 function hasEmbeddedMedia(data: AppData): boolean {
-  return data.settings.wallpaper.type === 'image' || Boolean(data.settings.customIcon)
+  return isEmbeddedWallpaper(data.settings.wallpaper) || Boolean(data.settings.customIcon)
 }
 
 function stripSnapshotMedia(data: AppData): AppData {
   const nextSettings: AppSettings = {
     ...data.settings,
-    wallpaper: data.settings.wallpaper.type === 'image'
+    wallpaper: isEmbeddedWallpaper(data.settings.wallpaper)
       ? { type: 'preset', value: 'sunrise' }
       : data.settings.wallpaper,
   }
@@ -560,6 +633,8 @@ function makeSnapshot(data: AppData, strip: boolean): StoredPreImportSnapshot {
     moodLogsCount: data.moodLogs.length,
     notesCount: data.notes.length,
     focusCount: data.focusSessions?.length ?? 0,
+    plansCount: data.plans?.length ?? 0,
+    longGoalsCount: data.longGoals?.length ?? 0,
   }
   return strip
     ? { meta: { ...baseMeta, strippedMedia: true }, data: stripSnapshotMedia(data) }
@@ -690,12 +765,16 @@ function readStoredSnapshot(): StoredPreImportSnapshot | null {
       moodLogsCount: typeof parsed.meta.moodLogsCount === 'number' && Number.isFinite(parsed.meta.moodLogsCount) ? Math.max(0, Math.round(parsed.meta.moodLogsCount)) : 0,
       notesCount: typeof parsed.meta.notesCount === 'number' && Number.isFinite(parsed.meta.notesCount) ? Math.max(0, Math.round(parsed.meta.notesCount)) : 0,
       focusCount: typeof parsed.meta.focusCount === 'number' && Number.isFinite(parsed.meta.focusCount) ? Math.max(0, Math.round(parsed.meta.focusCount)) : 0,
+      plansCount: typeof parsed.meta.plansCount === 'number' && Number.isFinite(parsed.meta.plansCount) ? Math.max(0, Math.round(parsed.meta.plansCount)) : 0,
+      longGoalsCount: typeof parsed.meta.longGoalsCount === 'number' && Number.isFinite(parsed.meta.longGoalsCount) ? Math.max(0, Math.round(parsed.meta.longGoalsCount)) : 0,
       ...(parsed.meta.strippedMedia === true ? { strippedMedia: true } : {}),
     }
     const data = normalizeBackup(parsed.data)
     if (data.tasks.length !== meta.tasksCount || data.checkIns.length !== meta.checkInsCount ||
         data.diaries.length !== meta.diariesCount || data.notes.length !== meta.notesCount ||
-        data.moodLogs.length !== meta.moodLogsCount || (data.focusSessions?.length ?? 0) !== meta.focusCount) return null
+        data.moodLogs.length !== meta.moodLogsCount || (data.focusSessions?.length ?? 0) !== meta.focusCount ||
+        (parsed.meta.plansCount !== undefined && (data.plans?.length ?? 0) !== meta.plansCount) ||
+        (parsed.meta.longGoalsCount !== undefined && (data.longGoals?.length ?? 0) !== meta.longGoalsCount)) return null
     return { meta, data }
   } catch {
     return null
@@ -945,6 +1024,8 @@ export function createSeedData(): AppData {
     notes,
     focusSessions,
     waterLogs,
+    plans: [],
+    longGoals: [],
     settings: { ...defaultSettings(), wallpaper: { type: 'preset', value: 'sunrise' } },
   }
 }

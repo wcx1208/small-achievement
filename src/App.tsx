@@ -6,6 +6,7 @@ import { FocusModal } from './features/focus/FocusModal'
 import { BottomNav } from './components/BottomNav'
 import type { TabId } from './components/BottomNav'
 import { TodayPage } from './pages/TodayPage'
+import { PlanPage } from './pages/PlanPage'
 import { JournalPage } from './pages/JournalPage'
 import type { JournalSubTab } from './pages/JournalPage'
 import { StatsPage } from './pages/StatsPage'
@@ -15,19 +16,20 @@ import { BadgeModal } from './features/rewards/BadgeModal'
 import { pickQuote } from './data/quotes'
 import { WALLPAPERS, findPreset } from './data/presets'
 import type { ThemeMode, Wallpaper } from './data/types'
+import { getPresetIconPreview, syncDocumentFavicon } from './plugins/appIcon'
 import {
   BarChartIcon,
   BookOpenIcon,
+  CalendarIcon,
   ContrastIcon,
   MoonIcon,
   PauseIcon,
-  SparklesIcon,
   SunIcon,
   TimerIcon,
   UserCircleIcon,
 } from './components/Icons'
 
-const PAGE_ANGLE: Record<TabId, number> = { today: 0, journal: 18, stats: 36, me: -28 }
+const PAGE_ANGLE: Record<TabId, number> = { today: 0, plan: 9, journal: 18, stats: 36, me: -28 }
 
 const THEME_CYCLE: ThemeMode[] = ['auto', 'light', 'dark']
 const THEME_LABEL: Record<ThemeMode, string> = {
@@ -80,6 +82,7 @@ function AppSkeleton() {
 function Shell() {
   const ctx = useData()
   const [tab, setTab] = useState<TabId>('today')
+  const [planFocusRequest, setPlanFocusRequest] = useState<{ date: string; seq: number } | null>(null)
   const [journalSubTab, setJournalSubTab] = useState<JournalSubTab>('diary')
   const [quote, setQuote] = useState<{ text: string; key: number } | null>(null)
   const [resolvedDark, setResolvedDark] = useState<boolean>(() =>
@@ -122,6 +125,13 @@ function Shell() {
     root.style.setProperty('--wallpaper-opacity', String(wp.type === 'image' ? (wp.opacity ?? 1) : 1))
   }, [wp, resolvedDark])
 
+  // 同步网页端 Favicon / apple-touch-icon（支持自定义图片与预设图标联动）
+  const activeCustomIcon = ctx?.data.settings.customIcon
+  const activeIconPreset = ctx?.data.settings.appIconPreset ?? 'default'
+  useEffect(() => {
+    syncDocumentFavicon(activeCustomIcon || (activeIconPreset !== 'default' ? getPresetIconPreview(activeIconPreset) : null))
+  }, [activeCustomIcon, activeIconPreset])
+
   useEffect(() => {
     window.scrollTo(0, 0)
   }, [tab])
@@ -149,7 +159,7 @@ function Shell() {
     return <AppSkeleton />
   }
 
-  const { data, badgeQueue, ackBadge, notice, updateSettings, setSelectedDate, notify } = ctx
+  const { data, badgeQueue, ackBadge, notice, updateSettings, setSelectedDate, notify, wallpaperMediaUrl } = ctx
 
   const cycleTheme = async () => {
     const idx = THEME_CYCLE.indexOf(themeSetting)
@@ -176,6 +186,19 @@ function Shell() {
     setTab('journal')
   }
 
+  /** 统一跳转计划页：从今日预览传入所选日期，直接点底部/桌面 Tab 则默认今天 */
+  const openPlanTab = (targetDate?: string) => {
+    setPlanFocusRequest((prev) => ({ date: targetDate || ctx.today, seq: (prev?.seq ?? 0) + 1 }))
+    setTab('plan')
+  }
+
+  const handleNavChange = (next: TabId) => {
+    if (next === 'plan') {
+      setPlanFocusRequest((prev) => ({ date: ctx.today, seq: (prev?.seq ?? 0) + 1 }))
+    }
+    setTab(next)
+  }
+
   const bgStyle = wallpaperStyle(wp, tab, resolvedDark)
   const isFocusLive = globalFocus.status === 'running' || globalFocus.status === 'paused'
   const focusClockSec = globalFocus.mode === 'flowtime' ? globalFocus.elapsedSeconds : globalFocus.secondsLeft
@@ -183,6 +206,7 @@ function Shell() {
 
   const desktopNavItems: { id: TabId; label: string; Icon: typeof SunIcon }[] = [
     { id: 'today', label: '今日', Icon: SunIcon },
+    { id: 'plan', label: '计划', Icon: CalendarIcon },
     { id: 'journal', label: '手账', Icon: BookOpenIcon },
     { id: 'stats', label: '统计', Icon: BarChartIcon },
     { id: 'me', label: '我的', Icon: UserCircleIcon },
@@ -193,15 +217,15 @@ function Shell() {
       {/* 底层：自适应壁纸层 */}
       <div className="fixed inset-0 -z-10 transition-colors duration-300" style={bgStyle} />
 
-      {/* 自定义照片壁纸层（实时响应 --wallpaper-opacity，带防过曝柔化幕层） */}
-      {wp.type === 'image' && (
+      {/* 自定义照片壁纸层（使用 IndexedDB 高清 ObjectURL + <img> object-cover 渲染，杜绝压缩糊屏） */}
+      {wp.type === 'image' && wallpaperMediaUrl && (
         <>
-          <div
-            className="fixed inset-0 -z-10 bg-cover bg-center"
-            style={{
-              backgroundImage: `url(${wp.value})`,
-              opacity: 'var(--wallpaper-opacity, 1)',
-            }}
+          <img
+            src={wallpaperMediaUrl}
+            alt=""
+            aria-hidden="true"
+            className="pointer-events-none fixed inset-0 -z-10 h-full w-full object-cover object-center select-none"
+            style={{ opacity: 'var(--wallpaper-opacity, 1)' }}
           />
           <div className="wallpaper-veil pointer-events-none fixed inset-0 -z-10" />
         </>
@@ -215,9 +239,11 @@ function Shell() {
             onClick={() => setTab('today')}
             className="inline-flex min-h-[42px] shrink-0 items-center gap-2 text-[17px] font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap"
           >
-            <span className="grid h-8 w-8 place-items-center rounded-xl bg-gradient-to-br from-[#FF8A4C] to-[#EA580C] text-white shadow-xs">
-              <SparklesIcon size={16} />
-            </span>
+            <img
+              src={activeCustomIcon || getPresetIconPreview(activeIconPreset)}
+              alt=""
+              className="h-8 w-8 rounded-xl object-cover shadow-xs"
+            />
             <span>小成就</span>
           </button>
 
@@ -228,7 +254,7 @@ function Shell() {
                 <button
                   key={id}
                   type="button"
-                  onClick={() => setTab(id)}
+                  onClick={() => handleNavChange(id)}
                   aria-current={active ? 'page' : undefined}
                   className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full px-4 py-1.5 text-sm font-medium transition ${
                     active
@@ -330,6 +356,7 @@ function Shell() {
         <div className={tab === 'today' ? 'anim-tab-fade block' : 'hidden'}>
           <TodayPage
             showQuote={showQuote}
+            onOpenPlan={(ds) => openPlanTab(ds)}
             onOpenDiary={() => openJournalSubTab('diary')}
             onOpenNotes={() => openJournalSubTab('notes')}
             onGoJournal={() => openJournalSubTab('mood')}
@@ -337,6 +364,28 @@ function Shell() {
             themeMode={themeSetting}
           />
         </div>
+
+        {tab === 'plan' && (
+          <div key="tab-plan" className="anim-tab-fade">
+            <PlanPage
+              plans={data.plans ?? []}
+              longGoals={data.longGoals ?? []}
+              today={ctx.today}
+              focusDateRequest={planFocusRequest}
+              onNotify={notify}
+              actions={{
+                savePlan: ctx.savePlan,
+                addPlansBatch: ctx.addPlansBatch,
+                togglePlanCompleted: ctx.togglePlanCompleted,
+                postponePlanToTomorrow: ctx.postponePlanToTomorrow,
+                deletePlan: ctx.deletePlan,
+                saveGoal: ctx.saveGoal,
+                setGoalArchived: ctx.setGoalArchived,
+                deleteGoal: ctx.deleteGoal,
+              }}
+            />
+          </div>
+        )}
 
         {tab === 'journal' && (
           <div key="tab-journal" className="anim-tab-fade">
@@ -365,7 +414,7 @@ function Shell() {
         )}
       </main>
 
-      <BottomNav tab={tab} onChange={setTab} />
+      <BottomNav tab={tab} onChange={handleNavChange} />
 
       {/* 全局弹窗层 */}
       <FocusModal />

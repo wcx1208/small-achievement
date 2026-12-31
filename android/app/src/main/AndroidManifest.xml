@@ -9,20 +9,74 @@
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
 
+        <!-- 真实宿主 Activity 始终保持 enabled，供小组件、通知、快捷方式与全部 activity-alias 稳定跳转 -->
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode"
-            android:name=".MainActivity"
+            android:name=".AppHostActivity"
             android:label="@string/title_activity_main"
             android:theme="@style/AppTheme.NoActionBarLaunch"
             android:launchMode="singleTask"
-            android:exported="true">
+            android:exported="true" />
 
+        <!-- 预设桌面图标 1：星空月壤（沿用原 .MainActivity 组件名，保障 v1.13.1 覆盖安装桌面槽位不丢失） -->
+        <activity-alias
+            android:name=".MainActivity"
+            android:targetActivity=".AppHostActivity"
+            android:enabled="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round"
+            android:label="@string/app_name">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity-alias>
 
-        </activity>
+        <!-- 预设桌面图标 2：晨曦暖阳 -->
+        <activity-alias
+            android:name=".LauncherSunrise"
+            android:targetActivity=".AppHostActivity"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_sunrise"
+            android:roundIcon="@mipmap/ic_launcher_sunrise_round"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 预设桌面图标 3：深海极光 -->
+        <activity-alias
+            android:name=".LauncherAurora"
+            android:targetActivity=".AppHostActivity"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_aurora"
+            android:roundIcon="@mipmap/ic_launcher_aurora_round"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <!-- 预设桌面图标 4：极简月光 -->
+        <activity-alias
+            android:name=".LauncherMoonlight"
+            android:targetActivity=".AppHostActivity"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_moonlight"
+            android:roundIcon="@mipmap/ic_launcher_moonlight_round"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -53,4 +107,6 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Android 12+ 精确提醒；未授权时仍会安排提醒，但系统可能延迟投递 -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!-- 兼容低版本 Android 创建自定义桌面快捷方式 -->
+    <uses-permission android:name="com.android.launcher.permission.INSTALL_SHORTCUT" />
 </manifest>

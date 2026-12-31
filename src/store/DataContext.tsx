@@ -5,6 +5,7 @@ import { App as CapApp } from '@capacitor/app'
 import { Preferences } from '@capacitor/preferences'
 import type {
   AppData,
+  AppIconPreset,
   AppSettings,
   DiaryEntry,
   MoodLog,
@@ -16,6 +17,17 @@ import type {
 } from '../data/types'
 import * as storage from '../storage'
 import type { PreImportSnapshotMeta } from '../storage'
+import {
+  deleteWallpaperRef,
+  gcUnusedWallpapers,
+  getWallpaperMediaMeta,
+  isIdbWallpaperRef,
+  loadWallpaperBlob,
+  saveWallpaperBlob,
+  saveWallpaperDataUrl,
+  type WallpaperMediaMeta,
+} from '../storage/mediaStore'
+import { getNativeIconState, isValidAppIconPreset, switchNativePresetIcon } from '../plugins/appIcon'
 import { BADGE_MAP, evaluateBadges } from '../data/badges'
 import type { BadgeDef } from '../data/badges'
 import { DEFAULT_TAGS, NOTE_COLORS } from '../data/presets'
@@ -24,6 +36,21 @@ import { isValidDateKey, todayStr } from '../lib/date'
 import { mergeTags } from '../lib/tags'
 import { refreshWidgetNow } from '../plugins/widget'
 import { applyFocus, ensureDone, type FocusCredit } from './focusCredit'
+import type {
+  GoalDraft,
+  LongTermGoal,
+  PlanItem,
+  PlanItemDraft,
+} from '../features/plan/types'
+import {
+  diffDays,
+  hasDuplicatePlan,
+  isGoalColor,
+  isPlanSlot,
+  isValidTimeKey,
+  postponePlanToNextDay,
+  timeToMinutes,
+} from '../features/plan/planLogic'
 import { uid } from '../lib/uid'
 
 /** 全局数据上下文：页面组件不直接碰 localStorage，一律通过这里的 action 修改 */
@@ -128,10 +155,26 @@ interface DataContextValue {
   saveNote: (input: { id?: string; updatedAt?: number; text: string; color?: string; pinned?: boolean; tags?: string[] }) => Promise<boolean>
   togglePinNote: (id: string) => Promise<boolean>
   deleteNote: (id: string, updatedAt: number) => Promise<boolean>
+  savePlan: (draft: PlanItemDraft) => Promise<boolean>
+  addPlansBatch: (items: PlanItem[]) => Promise<{ ok: boolean; added: number }>
+  togglePlanCompleted: (id: string) => Promise<boolean>
+  postponePlanToTomorrow: (id: string) => Promise<boolean>
+  deletePlan: (id: string) => Promise<boolean>
+  saveGoal: (draft: GoalDraft) => Promise<boolean>
+  setGoalArchived: (id: string, archived: boolean) => Promise<boolean>
+  deleteGoal: (id: string) => Promise<boolean>
   setWallpaper: (w: Wallpaper) => Promise<boolean>
+  setWallpaperBlob: (
+    blob: Blob,
+    meta?: { width?: number; height?: number; original?: boolean },
+    opacity?: number,
+  ) => Promise<boolean>
+  setAppIconPreset: (preset: AppIconPreset) => Promise<{ ok: boolean; message?: string }>
   setCustomIcon: (dataUrl: string | null) => Promise<boolean>
+  wallpaperMediaUrl: string | null
+  wallpaperMediaMeta: WallpaperMediaMeta | null
   updateSettings: (patch: Partial<AppSettings>) => Promise<boolean>
-  importData: (raw: unknown) => Promise<boolean>
+  importData: (raw: unknown, opts?: { wallpaperDataUrl?: string; wallpaperOpacity?: number; onWallpaperFallback?: () => void }) => Promise<boolean>
   resetData: (mode: 'seed' | 'empty') => Promise<boolean>
 }
 
@@ -150,6 +193,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
     () => storage.getPreImportSnapshotMeta(),
   )
   const [notice, setNotice] = useState<string | null>(null)
+  const [wallpaperMediaUrl, setWallpaperMediaUrl] = useState<string | null>(null)
+  const [wallpaperMediaMeta, setWallpaperMediaMeta] = useState<WallpaperMediaMeta | null>(null)
+  const [wallpaperReloadTick, setWallpaperReloadTick] = useState(0)
+  const activeObjectUrlRef = useRef<string | null>(null)
+  const migratingWallpaperRef = useRef(false)
   const noticeTimer = useRef<number | undefined>(undefined)
   const widgetSyncTimer = useRef<number | undefined>(undefined)
   const dataRef = useRef<AppData | null>(null)
@@ -341,6 +389,12 @@ export function DataProvider({ children }: { children: ReactNode }) {
         const updated = updater(current)
         if (!updated) return
         let next = updated
+        if (Capacitor.isNativePlatform() && (mode === 'import' || mode === 'restore')) {
+          const nextSettings = { ...next.settings }
+          if (current.settings.appIconPreset) nextSettings.appIconPreset = current.settings.appIconPreset
+          else delete nextSettings.appIconPreset
+          next = { ...next, settings: nextSettings }
+        }
         const newIds = evaluateBadges(next)
         if (newIds.length) {
           next = {
@@ -378,6 +432,119 @@ export function DataProvider({ children }: { children: ReactNode }) {
     },
     [notify, scheduleWidgetSync, syncToday],
   )
+
+  // 高清壁纸加载与旧版 dataURL 自动无损迁移至 IndexedDB
+  const wallpaperSetting = data?.settings.wallpaper
+  useEffect(() => {
+    let cancelled = false
+    const revokePrev = () => {
+      if (activeObjectUrlRef.current) {
+        URL.revokeObjectURL(activeObjectUrlRef.current)
+        activeObjectUrlRef.current = null
+      }
+    }
+
+    if (!wallpaperSetting || wallpaperSetting.type !== 'image') {
+      revokePrev()
+      setWallpaperMediaUrl(null)
+      setWallpaperMediaMeta(null)
+      return
+    }
+
+    if (isIdbWallpaperRef(wallpaperSetting.value)) {
+      const ref = wallpaperSetting.value
+      void Promise.all([loadWallpaperBlob(ref), getWallpaperMediaMeta(ref)]).then(([blob, meta]) => {
+        if (cancelled) return
+        revokePrev()
+        if (blob) {
+          const url = URL.createObjectURL(blob)
+          activeObjectUrlRef.current = url
+          setWallpaperMediaUrl(url)
+          setWallpaperMediaMeta(meta)
+        } else {
+          setWallpaperMediaUrl(null)
+          setWallpaperMediaMeta(null)
+        }
+      })
+      return () => {
+        cancelled = true
+      }
+    }
+
+    // 向后兼容旧版 localStorage data:image/... 壁纸：立即展示并后台迁移进 IndexedDB（不可变新键，失败即回收）
+    if (wallpaperSetting.value.startsWith('data:image/')) {
+      revokePrev()
+      setWallpaperMediaUrl(wallpaperSetting.value)
+      if (!readOnly.current && !migratingWallpaperRef.current) {
+        migratingWallpaperRef.current = true
+        const legacyDataUrl = wallpaperSetting.value
+        const legacyOpacity = wallpaperSetting.opacity ?? 1
+        void saveWallpaperDataUrl(legacyDataUrl, { original: false })
+          .then(async ({ ref, meta }) => {
+            if (cancelled) {
+              await deleteWallpaperRef(ref)
+              return
+            }
+            const ok = await commit((current) => {
+              if (current.settings.wallpaper.type !== 'image' || current.settings.wallpaper.value !== legacyDataUrl) {
+                return null
+              }
+              return {
+                ...current,
+                settings: {
+                  ...current.settings,
+                  wallpaper: { type: 'image', value: ref, opacity: legacyOpacity },
+                },
+              }
+            }, false)
+            if (ok) {
+              setWallpaperMediaMeta(meta)
+            } else {
+              await deleteWallpaperRef(ref)
+            }
+          })
+          .catch(() => {
+            /* 若环境禁用 IndexedDB 则静默保留旧 dataURL */
+          })
+          .finally(() => {
+            migratingWallpaperRef.current = false
+          })
+      }
+    }
+
+    return () => {
+      cancelled = true
+    }
+  }, [wallpaperSetting, wallpaperReloadTick, commit])
+
+  useEffect(() => {
+    return () => {
+      if (activeObjectUrlRef.current) {
+        URL.revokeObjectURL(activeObjectUrlRef.current)
+        activeObjectUrlRef.current = null
+      }
+    }
+  }, [])
+
+  // 原生端启动时对齐当前真实启用的桌面图标 alias（确保 UI 与桌面一致）
+  const hasHydrated = Boolean(data)
+  useEffect(() => {
+    if (!hasHydrated || !Capacitor.isNativePlatform()) return
+    let cancelled = false
+    void getNativeIconState().then((state) => {
+      if (cancelled || !state || !isValidAppIconPreset(state.activePreset)) return
+      const currentPreset = dataRef.current?.settings.appIconPreset ?? 'default'
+      if (currentPreset !== state.activePreset && !readOnly.current) {
+        void commit((current) => ({
+          ...current,
+          settings: { ...current.settings, appIconPreset: state.activePreset },
+        }), false)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [hasHydrated, commit])
 
   const addTask = useCallback(
     async (title: string, repeat: Repeat, category: TaskCategory = 'life', extra?: TaskExtraOptions) => {
@@ -767,9 +934,284 @@ export function DataProvider({ children }: { children: ReactNode }) {
     })
   }, [commit])
 
-  const setWallpaper = useCallback(async (w: Wallpaper) => {
-    return commit((current) => ({ ...current, settings: { ...current.settings, wallpaper: w } }))
+  /** 计划模式：新建或编辑单条安排 */
+  const savePlan = useCallback(async (draft: PlanItemDraft) => {
+    const cleanTitle = draft.title.trim().slice(0, 60)
+    if (!cleanTitle || !isValidDateKey(draft.date)) return false
+    const isExact = draft.precision === 'exact'
+    if (isExact) {
+      if (!isValidTimeKey(draft.startTime) || !isValidTimeKey(draft.endTime)) return false
+      if ((timeToMinutes(draft.endTime) ?? 0) <= (timeToMinutes(draft.startTime) ?? 0)) return false
+    }
+    const cleanNote = draft.note?.trim().slice(0, 300) || undefined
+    return commit((current) => {
+      const existingPlans = current.plans ?? []
+      const goals = current.longGoals ?? []
+      const validGoalId = draft.goalId && goals.some((g) => g.id === draft.goalId) ? draft.goalId : undefined
+      const now = Date.now()
+      const slot = !isExact ? (isPlanSlot(draft.slot) ? draft.slot : 'anytime') : undefined
+      if (draft.id) {
+        const idx = existingPlans.findIndex((p) => p.id === draft.id)
+        if (idx < 0) return null
+        const prev = existingPlans[idx]
+        const updated: PlanItem = {
+          id: prev.id,
+          title: cleanTitle,
+          date: draft.date,
+          precision: isExact ? 'exact' : 'flexible',
+          ...(isExact ? { startTime: draft.startTime, endTime: draft.endTime } : { slot }),
+          ...(validGoalId ? { goalId: validGoalId } : {}),
+          ...(cleanNote ? { note: cleanNote } : {}),
+          completed: prev.completed,
+          ...(prev.completed && prev.completedAt ? { completedAt: prev.completedAt } : {}),
+          createdAt: prev.createdAt,
+        }
+        const nextPlans = [...existingPlans]
+        nextPlans[idx] = updated
+        return { ...current, plans: nextPlans }
+      }
+      const created: PlanItem = {
+        id: uid(),
+        title: cleanTitle,
+        date: draft.date,
+        precision: isExact ? 'exact' : 'flexible',
+        ...(isExact ? { startTime: draft.startTime, endTime: draft.endTime } : { slot }),
+        ...(validGoalId ? { goalId: validGoalId } : {}),
+        ...(cleanNote ? { note: cleanNote } : {}),
+        completed: false,
+        createdAt: now,
+      }
+      return { ...current, plans: [...existingPlans, created] }
+    }, false)
   }, [commit])
+
+  /** 计划模式：批量铺排（再次防重与校验外键） */
+  const addPlansBatch = useCallback(async (items: PlanItem[]) => {
+    if (items.length === 0) return { ok: false, added: 0 }
+    let added = 0
+    const ok = await commit((current) => {
+      const existingPlans = current.plans ?? []
+      const goals = current.longGoals ?? []
+      const goalIds = new Set(goals.map((g) => g.id))
+      const next = [...existingPlans]
+      const now = Date.now()
+      let idx = 0
+      for (const item of items) {
+        const cleanTitle = item.title.trim().slice(0, 60)
+        if (!cleanTitle || !isValidDateKey(item.date)) continue
+        const isExact = item.precision === 'exact' && isValidTimeKey(item.startTime) && isValidTimeKey(item.endTime) &&
+          (timeToMinutes(item.endTime!) ?? 0) > (timeToMinutes(item.startTime!) ?? 0)
+        const candidate: PlanItem = {
+          id: uid(),
+          title: cleanTitle,
+          date: item.date,
+          precision: isExact ? 'exact' : 'flexible',
+          ...(isExact
+            ? { startTime: item.startTime, endTime: item.endTime }
+            : { slot: isPlanSlot(item.slot) ? item.slot : 'anytime' }),
+          ...(item.goalId && goalIds.has(item.goalId) ? { goalId: item.goalId } : {}),
+          ...(item.note?.trim() ? { note: item.note.trim().slice(0, 300) } : {}),
+          completed: false,
+          createdAt: now + idx,
+        }
+        idx++
+        if (hasDuplicatePlan(next, candidate)) continue
+        next.push(candidate)
+        added++
+      }
+      if (added === 0) return null
+      return { ...current, plans: next }
+    }, false)
+    return { ok, added }
+  }, [commit])
+
+  const togglePlanCompleted = useCallback(async (id: string) => {
+    return commit((current) => {
+      const plans = current.plans ?? []
+      if (!plans.some((p) => p.id === id)) return null
+      const now = Date.now()
+      return {
+        ...current,
+        plans: plans.map((p) => {
+          if (p.id !== id) return p
+          const nextDone = !p.completed
+          if (nextDone) return { ...p, completed: true, completedAt: now }
+          const { completedAt: _dropped, ...rest } = p
+          return { ...rest, completed: false }
+        }),
+      }
+    }, false)
+  }, [commit])
+
+  const postponePlanToTomorrow = useCallback(async (id: string) => {
+    return commit((current) => {
+      const plans = current.plans ?? []
+      if (!plans.some((p) => p.id === id)) return null
+      return {
+        ...current,
+        plans: plans.map((p) => (p.id === id ? postponePlanToNextDay(p) : p)),
+      }
+    }, false)
+  }, [commit])
+
+  const deletePlan = useCallback(async (id: string) => {
+    return commit((current) => {
+      const plans = current.plans ?? []
+      if (!plans.some((p) => p.id === id)) return null
+      return { ...current, plans: plans.filter((p) => p.id !== id) }
+    }, false)
+  }, [commit])
+
+  const saveGoal = useCallback(async (draft: GoalDraft) => {
+    const cleanTitle = draft.title.trim().slice(0, 40)
+    if (!cleanTitle || !isValidDateKey(draft.startDate)) return false
+    const cleanTarget = draft.targetDate && isValidDateKey(draft.targetDate) && diffDays(draft.startDate, draft.targetDate) >= 0
+      ? draft.targetDate
+      : undefined
+    const cleanNote = draft.note?.trim().slice(0, 240) || undefined
+    const color = isGoalColor(draft.color) ? draft.color : 'orange'
+    return commit((current) => {
+      const goals = current.longGoals ?? []
+      if (draft.id) {
+        if (!goals.some((g) => g.id === draft.id)) return null
+        return {
+          ...current,
+          longGoals: goals.map((g) => {
+            if (g.id !== draft.id) return g
+            const next: LongTermGoal = {
+              id: g.id,
+              title: cleanTitle,
+              color,
+              startDate: draft.startDate,
+              ...(cleanTarget ? { targetDate: cleanTarget } : {}),
+              ...(cleanNote ? { note: cleanNote } : {}),
+              createdAt: g.createdAt,
+              archived: g.archived,
+            }
+            return next
+          }),
+        }
+      }
+      const created: LongTermGoal = {
+        id: uid(),
+        title: cleanTitle,
+        color,
+        startDate: draft.startDate,
+        ...(cleanTarget ? { targetDate: cleanTarget } : {}),
+        ...(cleanNote ? { note: cleanNote } : {}),
+        createdAt: Date.now(),
+        archived: false,
+      }
+      return { ...current, longGoals: [...goals, created] }
+    }, false)
+  }, [commit])
+
+  const setGoalArchived = useCallback(async (id: string, archived: boolean) => {
+    return commit((current) => {
+      const goals = current.longGoals ?? []
+      if (!goals.some((g) => g.id === id)) return null
+      return {
+        ...current,
+        longGoals: goals.map((g) => (g.id === id ? { ...g, archived } : g)),
+      }
+    }, false)
+  }, [commit])
+
+  /** 删除目标时保留原排程为独立安排，仅移除关联 goalId */
+  const deleteGoal = useCallback(async (id: string) => {
+    return commit((current) => {
+      const goals = current.longGoals ?? []
+      if (!goals.some((g) => g.id === id)) return null
+      const plans = (current.plans ?? []).map((p) => {
+        if (p.goalId !== id) return p
+        const { goalId: _removed, ...rest } = p
+        return rest
+      })
+      return {
+        ...current,
+        longGoals: goals.filter((g) => g.id !== id),
+        plans,
+      }
+    }, false)
+  }, [commit])
+
+  const collectActiveWallpaperRefs = useCallback((current: AppData | null): string[] => {
+    const refs: string[] = []
+    if (current?.settings.wallpaper.type === 'image' && isIdbWallpaperRef(current.settings.wallpaper.value)) {
+      refs.push(current.settings.wallpaper.value)
+    }
+    const snap = storage.loadPreImportSnapshot()
+    if (snap?.settings.wallpaper.type === 'image' && isIdbWallpaperRef(snap.settings.wallpaper.value)) {
+      refs.push(snap.settings.wallpaper.value)
+    }
+    return refs
+  }, [])
+
+  const setWallpaper = useCallback(async (w: Wallpaper) => {
+    const ok = await commit((current) => ({ ...current, settings: { ...current.settings, wallpaper: w } }))
+    if (ok && w.type === 'preset') {
+      void gcUnusedWallpapers(collectActiveWallpaperRefs(dataRef.current)).then(() => {
+        setWallpaperMediaMeta(null)
+        setWallpaperReloadTick((t) => t + 1)
+      })
+    }
+    return ok
+  }, [commit, collectActiveWallpaperRefs])
+
+  /** 高清壁纸采用不可变键保存至 IndexedDB：先落新图再提交引用，失败回收新图，提交成功再 GC 无引用旧图 */
+  const setWallpaperBlob = useCallback(
+    async (
+      blob: Blob,
+      meta?: { width?: number; height?: number; original?: boolean },
+      opacity = 1,
+    ) => {
+      if (readOnly.current) {
+        notify(storage.READ_ONLY_WARNING)
+        return false
+      }
+      let saved: { ref: string; meta: WallpaperMediaMeta }
+      try {
+        saved = await saveWallpaperBlob(blob, meta)
+      } catch (error) {
+        notify((error as Error).message || '高清壁纸保存失败，请检查设备存储空间')
+        return false
+      }
+      const nextOpacity = Math.min(1, Math.max(0.3, opacity))
+      const ok = await commit((current) => ({
+        ...current,
+        settings: {
+          ...current.settings,
+          wallpaper: { type: 'image', value: saved.ref, opacity: nextOpacity },
+        },
+      }))
+      if (ok) {
+        setWallpaperMediaMeta(saved.meta)
+        setWallpaperReloadTick((t) => t + 1)
+        void gcUnusedWallpapers(collectActiveWallpaperRefs(dataRef.current))
+      } else {
+        await deleteWallpaperRef(saved.ref)
+      }
+      return ok
+    },
+    [commit, notify, collectActiveWallpaperRefs],
+  )
+
+  /** 切换预设桌面图标（Android 原生通过 activity-alias 真切换桌面主图标） */
+  const setAppIconPreset = useCallback(
+    async (preset: AppIconPreset): Promise<{ ok: boolean; message?: string }> => {
+      const nativeRes = await switchNativePresetIcon(preset)
+      if (!nativeRes.ok) {
+        notify(nativeRes.message || '切换桌面图标失败')
+        return nativeRes
+      }
+      const saved = await commit((current) => ({
+        ...current,
+        settings: { ...current.settings, appIconPreset: preset },
+      }))
+      return saved ? { ok: true } : { ok: false, message: '图标设置未能保存' }
+    },
+    [commit, notify],
+  )
 
   /** 自定义 App 图标：传 null 清除恢复默认 */
   const setCustomIcon = useCallback(async (dataUrl: string | null) => {
@@ -786,15 +1228,43 @@ export function DataProvider({ children }: { children: ReactNode }) {
     return commit((current) => ({ ...current, settings: { ...current.settings, ...patch } }))
   }, [commit])
 
-  const importData = useCallback(async (raw: unknown) => {
+  const importData = useCallback(async (raw: unknown, opts?: { wallpaperDataUrl?: string; wallpaperOpacity?: number; onWallpaperFallback?: () => void }) => {
+    let savedRef: string | null = null
     try {
       const next = storage.normalizeBackup(raw)
-      return await commit(() => next, false, 'import')
+      let savedMeta: WallpaperMediaMeta | null = null
+      if (opts?.wallpaperDataUrl) {
+        try {
+          const saved = await saveWallpaperDataUrl(opts.wallpaperDataUrl)
+          savedRef = saved.ref
+          savedMeta = saved.meta
+          next.settings.wallpaper = {
+            type: 'image',
+            value: saved.ref,
+            opacity: Math.min(1, Math.max(0.3, opts.wallpaperOpacity ?? 1)),
+          }
+        } catch {
+          next.settings.wallpaper = { type: 'preset', value: 'sunrise' }
+          opts.onWallpaperFallback?.()
+        }
+      }
+      const ok = await commit(() => next, false, 'import')
+      if (ok) {
+        if (savedMeta) setWallpaperMediaMeta(savedMeta)
+        if (next.settings.wallpaper.type === 'image') {
+          setWallpaperReloadTick((t) => t + 1)
+        }
+        void gcUnusedWallpapers(collectActiveWallpaperRefs(dataRef.current))
+      } else if (savedRef) {
+        await deleteWallpaperRef(savedRef)
+      }
+      return ok
     } catch (error) {
+      if (savedRef) await deleteWallpaperRef(savedRef)
       notify((error as Error).message || '备份文件格式无法识别')
       return false
     }
-  }, [commit, notify])
+  }, [commit, notify, collectActiveWallpaperRefs])
 
   const restorePreImportSnapshot = useCallback(async () => {
     const ok = await commit(() => {
@@ -802,11 +1272,15 @@ export function DataProvider({ children }: { children: ReactNode }) {
       if (!snapshot) throw new Error('快照缺失或损坏，未更改当前记录。')
       return snapshot
     }, false, 'restore')
-    if (ok) notify(preImportSnapshotMeta?.strippedMedia
-      ? '已恢复导入前记录，快照因空间限制未包含自定义图片'
-      : '已恢复到导入前的数据状态')
+    if (ok) {
+      setWallpaperReloadTick((t) => t + 1)
+      void gcUnusedWallpapers(collectActiveWallpaperRefs(dataRef.current))
+      notify(preImportSnapshotMeta?.strippedMedia
+        ? '已恢复导入前记录，快照因空间限制未包含自定义图片'
+        : '已恢复到导入前的数据状态')
+    }
     return ok
-  }, [commit, notify, preImportSnapshotMeta])
+  }, [commit, notify, preImportSnapshotMeta, collectActiveWallpaperRefs])
 
   const resetData = useCallback(
     async (mode: 'seed' | 'empty') => {
@@ -861,8 +1335,20 @@ export function DataProvider({ children }: { children: ReactNode }) {
         saveNote,
         togglePinNote,
         deleteNote,
+        savePlan,
+        addPlansBatch,
+        togglePlanCompleted,
+        postponePlanToTomorrow,
+        deletePlan,
+        saveGoal,
+        setGoalArchived,
+        deleteGoal,
         setWallpaper,
+        setWallpaperBlob,
+        setAppIconPreset,
         setCustomIcon,
+        wallpaperMediaUrl,
+        wallpaperMediaMeta,
         updateSettings,
         importData,
         resetData,

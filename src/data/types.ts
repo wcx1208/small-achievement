@@ -1,3 +1,6 @@
+import type { GoalColor, LongTermGoal, PlanItem, PlanPrecision, PlanSlot } from '../features/plan/types'
+export type { GoalColor, LongTermGoal, PlanItem, PlanPrecision, PlanSlot }
+
 /** 全局数据模型：所有集合统一存放在 AppData 中，由 storage 模块整体读写 */
 
 export type Repeat = 'daily' | 'once' | 'weekdays' | 'weekly_target'
@@ -93,13 +96,16 @@ export interface FocusSession {
   reflection?: string
 }
 
-/** 壁纸：preset 为预设渐变/插画 id，image 为 dataURL */
+/** 壁纸：preset 为预设渐变/插画 id；image 为 IndexedDB 引用 (`idb://wallpaper`) 或兼容旧版 dataURL */
 export interface Wallpaper {
   type: 'preset' | 'image'
   value: string
-  /** 图片壁纸的不透明度 0.3~1，缺省 1（完全实色）；纯 CSS 实现，不重编码图片 */
+  /** 图片壁纸的不透明度 0.3-1，缺省 1（完全实色）；纯 CSS 实现，不重编码图片 */
   opacity?: number
 }
+
+/** 预设桌面图标 id（对应 Android activity-alias） */
+export type AppIconPreset = 'default' | 'sunrise' | 'aurora' | 'moonlight'
 
 /** 外观主题：auto 跟随系统 */
 export type ThemeMode = 'auto' | 'light' | 'dark'
@@ -108,11 +114,13 @@ export interface AppSettings {
   wallpaper: Wallpaper
   /** 用户自定义的心情标签（在默认标签之外累积） */
   customTags: string[]
-  /** 自定义 App 图标（dataURL，裁切后的方形图），用于导出 APK / PWA 安装图标 */
+  /** 预设桌面图标 id（default / sunrise / aurora / moonlight） */
+  appIconPreset?: AppIconPreset
+  /** 自定义 App 图标/头像（dataURL，裁切后的方形图），支持导出 PNG 与创建桌面快捷方式 */
   customIcon?: string
   /** 外观主题 */
   theme: ThemeMode
-  /** 卡片不透明度 0.3~1（1 = 完全实色，调低更通透） */
+  /** 卡片不透明度 0.3-1（1 = 完全实色，调低更通透） */
   cardAlpha?: number
   /** 是否在今日任务卡展示 5 天迷你打卡点阵 */
   showFiveDayStrip?: boolean
@@ -131,5 +139,9 @@ export interface AppData {
   focusSessions?: FocusSession[]
   /** 每日饮水杯数记录：key 为 YYYY-MM-DD，value 为杯数 (0~12) */
   waterLogs?: Record<string, number>
+  /** 计划模式：未来日历排程（精确小时 / 弹性时段） */
+  plans?: PlanItem[]
+  /** 计划模式：长期目标 */
+  longGoals?: LongTermGoal[]
   settings: AppSettings
 }

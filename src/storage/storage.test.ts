@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   createSeedData,
   defaultSettings,
+  extractBackupWallpaper,
   getPreImportSnapshotMeta,
   getStorageUsage,
   loadData,
@@ -15,6 +16,7 @@ import {
   withWriteLock,
   emptyData,
 } from './index'
+import { IDB_WALLPAPER_REF } from './mediaStore'
 
 function installMockLocalStorage(opts?: { failKeyOnFirstLarge?: string; maxSetLength?: number }) {
   const store = new Map<string, string>()
@@ -395,4 +397,159 @@ test('blocked IndexedDB rejects and closes a late connection without executing w
     assert.ok(closed)
     assert.equal(writes, 0)
   })
+})
+
+test('normalizeData accepts immutable idb://wallpaper/<id> and valid appIconPreset while rejecting invalid refs/presets', () => {
+  const immutableRef = 'idb://wallpaper/abc123_XYZ-9'
+  const valid = normalizeData({
+    tasks: [],
+    checkIns: [],
+    settings: {
+      wallpaper: { type: 'image', value: immutableRef, opacity: 0.72 },
+      appIconPreset: 'aurora',
+    },
+  })
+  assert.deepEqual(valid.settings.wallpaper, { type: 'image', value: immutableRef, opacity: 0.72 })
+  assert.equal(valid.settings.appIconPreset, 'aurora')
+
+  const legacy = normalizeData({
+    tasks: [],
+    checkIns: [],
+    settings: {
+      wallpaper: { type: 'image', value: IDB_WALLPAPER_REF, opacity: 0.9 },
+    },
+  })
+  assert.deepEqual(legacy.settings.wallpaper, { type: 'image', value: IDB_WALLPAPER_REF, opacity: 0.9 })
+
+  const invalid = normalizeData({
+    tasks: [],
+    checkIns: [],
+    settings: {
+      wallpaper: { type: 'image', value: 'idb://wallpaper/../hack', opacity: 0.8 },
+      appIconPreset: 'legacy-cheng',
+    },
+  })
+  assert.deepEqual(invalid.settings.wallpaper, { type: 'preset', value: 'sunrise' })
+  assert.equal(invalid.settings.appIconPreset, undefined)
+})
+
+test('extractBackupWallpaper separates large HD wallpaper without hitting localStorage quota', () => {
+  const largeUrl = 'data:image/jpeg;base64,' + 'A'.repeat(2_000_000)
+  const raw = {
+    app: 'xiaochengjiu',
+    schema: 1,
+    data: {
+      tasks: [{ id: 't1', title: '阅读', repeat: 'daily', createdAt: 1000, archived: false }],
+      checkIns: [],
+      settings: {
+        wallpaper: { type: 'image', value: largeUrl, opacity: 0.85 },
+        appIconPreset: 'moonlight',
+        theme: 'dark',
+        customTags: [],
+        reminder: { enabled: false, time: '21:00' },
+      },
+    },
+  }
+  const { sanitized, wallpaperDataUrl, wallpaperOpacity } = extractBackupWallpaper(raw)
+  assert.equal(wallpaperDataUrl, largeUrl)
+  assert.equal(wallpaperOpacity, 0.85)
+  const normalized = normalizeBackup(sanitized)
+  assert.deepEqual(normalized.settings.wallpaper, { type: 'image', value: IDB_WALLPAPER_REF, opacity: 0.85 })
+  assert.equal(normalized.settings.appIconPreset, 'moonlight')
+
+  installMockLocalStorage()
+  writeData(normalized, null)
+  const usage = getStorageUsage()
+  assert.ok(usage.wallpaperBytes < 200)
+  assert.ok(usage.usedBytes < 5000)
+})
+
+test('normalizeData and normalizeBackup round-trip plans and longGoals while dropping orphan goalId', () => {
+  const payload = {
+    app: 'xiaochengjiu',
+    schema: 1,
+    data: {
+      tasks: [],
+      checkIns: [],
+      longGoals: [
+        { id: 'g1', title: '英语六级', color: 'blue', startDate: '2026-12-01', targetDate: '2027-06-15', createdAt: 1000 },
+      ],
+      plans: [
+        { id: 'p1', title: '背单词', date: '2026-12-31', precision: 'flexible', slot: 'morning', goalId: 'g1', completed: false, createdAt: 2000 },
+        { id: 'p2', title: '模考', date: '2027-01-02', precision: 'exact', startTime: '09:00', endTime: '11:30', goalId: 'missing-goal', completed: true, completedAt: 3000, createdAt: 2500 },
+      ],
+      settings: defaultSettings(),
+    },
+  }
+  const parsed = normalizeBackup(payload)
+  assert.equal(parsed.longGoals?.length, 1)
+  assert.equal(parsed.plans?.length, 2)
+  assert.equal(parsed.plans?.[0].goalId, 'g1')
+  assert.equal(parsed.plans?.[1].goalId, undefined)
+  assert.equal(parsed.plans?.[1].endTime, '11:30')
+  assert.equal(parsed.plans?.[1].completed, true)
+
+  // 备份仅有 plans 时也不应被判定为空备份
+  const plansOnly = normalizeBackup({
+    tasks: [],
+    checkIns: [],
+    plans: [{ id: 'p3', title: '散步', date: '2027-01-03', precision: 'flexible', createdAt: 4000 }],
+  })
+  assert.equal(plansOnly.plans?.length, 1)
+  assert.equal(plansOnly.longGoals?.length, 0)
+
+  // 拒绝含脏计划日期的备份
+  assert.throws(() => normalizeBackup({
+    tasks: [],
+    checkIns: [],
+    plans: [{ id: 'bad', title: '坏日期', date: '2027-99-99', precision: 'flexible', createdAt: 4000 }],
+  }))
+})
+
+test('large dataset pre-import snapshot preserves idb:// wallpaper ref while still stripping embedded customIcon', () => {
+  installMockLocalStorage()
+  const ref = 'idb://wallpaper/test_a'
+  const bigText = '日'.repeat(9500)
+  const diaries = Array.from({ length: 45 }, (_, i) => ({
+    id: `d-${i}`,
+    date: '2026-12-31',
+    text: bigText,
+    createdAt: 1000 + i,
+    updatedAt: 1000 + i,
+  }))
+  const prevNoIcon = normalizeData({
+    tasks: [],
+    checkIns: [],
+    diaries,
+    settings: {
+      wallpaper: { type: 'image', value: ref, opacity: 0.9 },
+      theme: 'auto',
+      customTags: [],
+      reminder: { enabled: false, time: '21:00' },
+    },
+  })
+  const nextData = emptyData()
+  const rawPrev1 = writeData(prevNoIcon, null)
+  writeData(nextData, rawPrev1, 'import', prevNoIcon)
+  const snap1 = loadPreImportSnapshot()
+  assert.ok(snap1)
+  assert.deepEqual(snap1.settings.wallpaper, { type: 'image', value: ref, opacity: 0.9 })
+  assert.equal(getPreImportSnapshotMeta()?.strippedMedia, undefined)
+
+  // 若同时含超大内嵌 customIcon，剥离头像后仍必须保留轻量的 idb:// 壁纸引用
+  const prevWithIcon = normalizeData({
+    ...prevNoIcon,
+    settings: {
+      ...prevNoIcon.settings,
+      customIcon: 'data:image/png;base64,' + 'B'.repeat(100_000),
+    },
+  })
+  localStorage.clear()
+  const rawPrev2 = writeData(prevWithIcon, null)
+  writeData(nextData, rawPrev2, 'import', prevWithIcon)
+  const snap2 = loadPreImportSnapshot()
+  assert.ok(snap2)
+  assert.deepEqual(snap2.settings.wallpaper, { type: 'image', value: ref, opacity: 0.9 })
+  assert.equal(snap2.settings.customIcon, undefined)
+  assert.equal(getPreImportSnapshotMeta()?.strippedMedia, true)
 })

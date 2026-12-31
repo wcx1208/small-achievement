@@ -16,6 +16,7 @@ import { useFocus } from '../store/FocusContext'
 import { burstAt } from '../features/rewards/celebrate'
 import {
   BookOpenIcon,
+  CalendarIcon,
   ChevronRightIcon,
   ContrastIcon,
   DropletIcon,
@@ -28,6 +29,8 @@ import {
   SunriseIcon,
   TimerIcon,
 } from '../components/Icons'
+import { groupDayPlans } from '../features/plan/planLogic'
+import { GOAL_COLOR_THEMES, PLAN_SLOT_META } from '../features/plan/types'
 
 function ThemeIcon({ mode }: { mode: ThemeMode }) {
   if (mode === 'light') return <SunIcon size={17} />
@@ -51,6 +54,7 @@ const THEME_LABEL: Record<ThemeMode, string> = {
  */
 export function TodayPage({
   showQuote,
+  onOpenPlan,
   onOpenDiary,
   onOpenNotes,
   onGoJournal,
@@ -58,6 +62,7 @@ export function TodayPage({
   themeMode = 'auto',
 }: {
   showQuote: (kind: 'task' | 'mood') => void
+  onOpenPlan?: (targetDate?: string) => void
   onOpenDiary: () => void
   onOpenNotes: () => void
   onGoJournal?: () => void
@@ -89,6 +94,9 @@ export function TodayPage({
   const waterCups = (data.waterLogs ?? {})[activeDate] ?? 0
   const waterPct = Math.min(100, Math.round((waterCups / 8) * 100))
   const dayMood = data.moodLogs.find((m) => m.date === activeDate)
+  const dayPlanGroups = groupDayPlans(data.plans ?? [], activeDate)
+  const dayPlansAll = [...dayPlanGroups.exact, ...dayPlanGroups.flexible]
+  const dayPlansDone = dayPlansAll.filter((p) => p.completed).length
   const hasHistory = data.checkIns.length > 0
   const isEvening = new Date().getHours() >= 19
 
@@ -358,6 +366,70 @@ export function TodayPage({
 
       {/* 精简快速添加 */}
       <QuickAdd />
+
+      {/* 轻量「今日计划」预览入口 */}
+      {onOpenPlan && (
+        <button
+          type="button"
+          onClick={() => {
+            hapticTap()
+            onOpenPlan(activeDate)
+          }}
+          className="card block w-full p-4 text-left transition hover:border-orange-400/45 active:scale-[0.99]"
+          aria-label={`查看${dateTag}计划`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-orange-500/12 text-[var(--accent-primary)]">
+                <CalendarIcon size={16} />
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">{dateTag}计划</h2>
+                <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                  {dayPlansAll.length > 0
+                    ? `已排 ${dayPlansAll.length} 项（完成 ${dayPlansDone}） · 点开查看未来日历`
+                    : '把未来几天轻轻排好，看到就很安心'}
+                </p>
+              </div>
+            </div>
+            <span className="inline-flex shrink-0 items-center gap-0.5 text-xs font-medium text-[var(--accent-primary)]">
+              <span>{dayPlansAll.length > 0 ? '去看看' : '去排程'}</span>
+              <ChevronRightIcon size={14} />
+            </span>
+          </div>
+          {dayPlansAll.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              {dayPlansAll.slice(0, 3).map((item) => {
+                const goal = item.goalId ? (data.longGoals ?? []).find((g) => g.id === item.goalId) : undefined
+                const dotClass = goal ? GOAL_COLOR_THEMES[goal.color].dot : 'bg-[#ff7a3d]'
+                const timePrefix =
+                  item.precision === 'exact' && item.startTime
+                    ? `${item.startTime} `
+                    : `${PLAN_SLOT_META[item.slot ?? 'anytime'].label.replace('全天随时', '全天')} · `
+                return (
+                  <span
+                    key={item.id}
+                    className={`inline-flex max-w-full items-center gap-1.5 rounded-full bg-[var(--surface-control)] px-2.5 py-1 text-[11px] ${
+                      item.completed ? 'text-[var(--text-subtle)] line-through' : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+                    <span className="truncate">
+                      {timePrefix}
+                      {item.title}
+                    </span>
+                  </span>
+                )
+              })}
+              {dayPlansAll.length > 3 && (
+                <span className="inline-flex items-center px-1 text-[11px] text-[var(--text-muted)] tabular-nums">
+                  +{dayPlansAll.length - 3}
+                </span>
+              )}
+            </div>
+          )}
+        </button>
+      )}
 
       {/* 精致横滑周视图 */}
       <WeeklyOverview

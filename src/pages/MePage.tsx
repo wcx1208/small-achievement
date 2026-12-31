@@ -6,13 +6,15 @@ import { useData } from '../store/DataContext'
 import { BADGES, BADGE_MAP, badgeStats } from '../data/badges'
 import { DEFAULT_WALLPAPER_ID, WALLPAPERS, findPreset } from '../data/presets'
 import { quoteOfTheDay } from '../data/quotes'
-import type { AppData, ThemeMode } from '../data/types'
+import type { AppData, AppIconPreset, ThemeMode } from '../data/types'
 import { dateStr, formatDateCN, formatTime, todayStr, weekdayCN } from '../lib/date'
 import { buildMarkdownExport, renderWeeklyPosterPng } from '../lib/export'
 import { focusSummary, getGrowthLevel, getStreak, getTodayStatus, isDoneCheckIn } from '../lib/stats'
-import { CropModal } from '../components/CropModal'
+import { CropModal, type CropBlobResult } from '../components/CropModal'
 import { Modal } from '../components/Modal'
-import { getStorageUsage, normalizeBackup } from '../storage'
+import { extractBackupWallpaper, getStorageUsage, normalizeBackup } from '../storage'
+import { isIdbWallpaperRef, loadWallpaperDataUrl } from '../storage/mediaStore'
+import { APP_ICON_PRESETS, getPresetIconPreview, pinCustomIconShortcut } from '../plugins/appIcon'
 import {
   ArchiveIcon,
   AwardIcon,
@@ -36,7 +38,8 @@ import {
 } from '../components/Icons'
 
 const REMINDER_ID = 1001
-const MAX_IMAGE_FILE_BYTES = 15 * 1024 * 1024
+const MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024
+const MAX_BACKUP_EMBED_WALLPAPER_BYTES = 28_000_000
 
 function formatSnapshotTime(ts: number): string {
   if (!Number.isFinite(ts)) return '--'
@@ -126,16 +129,20 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
   useEffect(() => {
     const cancelStale = () => {
       setPendingImport(null)
+      setPendingImportWallpaper(null)
       setConfirmAction(null)
     }
     window.addEventListener('xcj:external-change', cancelStale)
     return () => window.removeEventListener('xcj:external-change', cancelStale)
   }, [])
   const [pendingImport, setPendingImport] = useState<AppData | null>(null)
+  const [pendingImportWallpaper, setPendingImportWallpaper] = useState<{ dataUrl: string; opacity: number } | null>(null)
   const [importing, setImporting] = useState(false)
+  const [switchingIcon, setSwitchingIcon] = useState<AppIconPreset | null>(null)
+  const [pinningShortcut, setPinningShortcut] = useState(false)
   const [restoringSnapshot, setRestoringSnapshot] = useState(false)
   const [badgesExpanded, setBadgesExpanded] = useState(true)
-  const [crop, setCrop] = useState<{ src: string; kind: 'wallpaper' | 'icon' } | null>(null)
+  const [crop, setCrop] = useState<{ src: string; kind: 'wallpaper' | 'icon'; file?: File; isObjectUrl?: boolean } | null>(null)
   const [opacityDraft, setOpacityDraft] = useState(100)
   const [cardAlphaDraft, setCardAlphaDraft] = useState(100)
   const [posterOpen, setPosterOpen] = useState(false)
@@ -168,7 +175,10 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
     preImportSnapshotMeta,
     restorePreImportSnapshot,
     setWallpaper,
+    setWallpaperBlob,
+    setAppIconPreset,
     setCustomIcon,
+    wallpaperMediaMeta,
     setArchived,
     deleteTask,
     resetData,
@@ -254,8 +264,40 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
   }
 
   const exportBackup = async () => {
-    const payload = JSON.stringify({ app: 'xiaochengjiu', schema: 1, exportedAt: new Date().toISOString(), data }, null, 2)
-    await downloadOrShareText(payload, `xiaochengjiu-backup-${todayStr()}.json`, 'application/json', '保存 JSON 备份', '已导出 JSON 完整备份')
+    let exportData = data
+    let omittedLargeWallpaper = false
+    if (data.settings.wallpaper.type === 'image' && isIdbWallpaperRef(data.settings.wallpaper.value)) {
+      const wpDataUrl = await loadWallpaperDataUrl(data.settings.wallpaper.value)
+      if (wpDataUrl && wpDataUrl.length <= MAX_BACKUP_EMBED_WALLPAPER_BYTES) {
+        exportData = {
+          ...data,
+          settings: {
+            ...data.settings,
+            wallpaper: { ...data.settings.wallpaper, value: wpDataUrl },
+          },
+        }
+      } else {
+        omittedLargeWallpaper = true
+        exportData = {
+          ...data,
+          settings: {
+            ...data.settings,
+            wallpaper: { type: 'preset', value: DEFAULT_WALLPAPER_ID },
+          },
+        }
+      }
+    }
+    if (omittedLargeWallpaper && isNative) {
+      notify('高清壁纸超过 20MB 或读取失败，本次备份未内嵌该壁纸')
+    }
+    const payload = JSON.stringify({ app: 'xiaochengjiu', schema: 1, exportedAt: new Date().toISOString(), data: exportData }, null, 2)
+    await downloadOrShareText(
+      payload,
+      `xiaochengjiu-backup-${todayStr()}.json`,
+      'application/json',
+      '保存 JSON 备份',
+      omittedLargeWallpaper ? '已导出 JSON 备份（高清壁纸超过 20MB 未内嵌）' : '已导出 JSON 完整备份',
+    )
   }
 
   const exportMarkdown = async () => {
@@ -289,23 +331,41 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
     e.target.value = ''
     if (!file) return
     let next: AppData
+    let wpPatch: { dataUrl: string; opacity: number } | null = null
     try {
       const parsed = JSON.parse(await file.text())
-      next = normalizeBackup(parsed?.data ?? parsed)
+      const extracted = extractBackupWallpaper(parsed?.data ?? parsed)
+      next = normalizeBackup(extracted.sanitized)
+      if (extracted.wallpaperDataUrl) {
+        wpPatch = { dataUrl: extracted.wallpaperDataUrl, opacity: extracted.wallpaperOpacity ?? 1 }
+      }
     } catch (error) {
       notify(`导入未完成：${(error as Error).message || '备份文件格式无法识别'}`)
       return
     }
+    setPendingImportWallpaper(wpPatch)
     setPendingImport(next)
   }
 
   const confirmImport = async () => {
     if (!pendingImport || importing) return
     const next = pendingImport
+    const wpPatch = pendingImportWallpaper
     setImporting(true)
     try {
-      if (!(await importData(next))) return
+      let wallpaperFallback = false
+      if (!(await importData(
+        next,
+        wpPatch
+          ? {
+              wallpaperDataUrl: wpPatch.dataUrl,
+              wallpaperOpacity: wpPatch.opacity,
+              onWallpaperFallback: () => { wallpaperFallback = true },
+            }
+          : undefined,
+      ))) return
       setPendingImport(null)
+      setPendingImportWallpaper(null)
       if (next.settings.reminder.enabled && isNative) {
         try {
           await scheduleReminder(next.settings.reminder.time)
@@ -318,7 +378,8 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
           await updateSettings({ reminder: { ...next.settings.reminder, enabled: false } })
         }
       }
-      notify(`导入成功：已恢复 ${next.tasks.length} 个任务与 ${next.checkIns.length} 条打卡记录`)
+      const wpNote = wallpaperFallback ? '（壁纸未能写入本地图库，已暂用晨曦预设）' : ''
+      notify(`导入成功：已恢复 ${next.tasks.length} 任务、${next.checkIns.length} 打卡与 ${(next.plans ?? []).length} 计划${wpNote}`)
     } finally {
       setImporting(false)
     }
@@ -353,41 +414,86 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
     if (next !== (wp.opacity ?? 1)) void setWallpaper({ ...wp, opacity: next })
   }
 
-  const readFile = (file: File): Promise<string> =>
-    new Promise((resolve, reject) => {
-      if (file.size > MAX_IMAGE_FILE_BYTES) {
-        reject(new Error('图片超过 15MB，请先压缩后再选'))
-        return
+  const closeCrop = () => {
+    setCrop((prev) => {
+      if (prev?.isObjectUrl && prev.src) {
+        URL.revokeObjectURL(prev.src)
       }
-      const r = new FileReader()
-      r.onload = () => resolve(String(r.result))
-      r.onerror = () => reject(new Error('图片读取失败'))
-      r.readAsDataURL(file)
+      return null
     })
+  }
 
   const onPick = async (e: ChangeEvent<HTMLInputElement>, kind: 'wallpaper' | 'icon') => {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
+    if (file.size > MAX_IMAGE_FILE_BYTES) {
+      notify('图片超过 20MB，请换一张稍小的图片')
+      return
+    }
     try {
-      setCrop({ src: await readFile(file), kind })
+      const objectUrl = URL.createObjectURL(file)
+      setCrop({ src: objectUrl, kind, file, isObjectUrl: true })
     } catch (error) {
       notify((error as Error).message || '图片读取失败，换一张试试？')
     }
   }
 
   const onCropOk = async (dataUrl: string) => {
-    const kind = crop?.kind
-    if (kind === 'wallpaper') {
-      if (await setWallpaper({ type: 'image', value: dataUrl, opacity: 1 })) {
-        setCrop(null)
-        notify('自定义壁纸已应用')
-      }
-    } else if (kind === 'icon') {
+    if (crop?.kind === 'icon') {
       if (await setCustomIcon(dataUrl)) {
-        setCrop(null)
-        notify('自定义 512px 图标已更新')
+        closeCrop()
+        notify('自定义 512px 图标已更新（已同步头像与网页图标）')
       }
+    }
+  }
+
+  const onCropWallpaperBlob = async (result: CropBlobResult) => {
+    const ok = await setWallpaperBlob(result.blob, {
+      width: result.width,
+      height: result.height,
+      original: result.original,
+    }, 1)
+    if (ok) {
+      closeCrop()
+      const modeText = result.original ? '原图无损' : '高清裁切'
+      notify(`自定义壁纸已应用（${modeText} · ${result.width}×${result.height}）`)
+    }
+  }
+
+  const handleSelectIconPreset = async (presetId: AppIconPreset) => {
+    const current = data.settings.appIconPreset ?? 'default'
+    if (current === presetId || switchingIcon) return
+    setSwitchingIcon(presetId)
+    try {
+      const meta = APP_ICON_PRESETS.find((p) => p.id === presetId)
+      const res = await setAppIconPreset(presetId)
+      if (res.ok) {
+        notify(
+          isNative
+            ? `已切换桌面图标为「${meta?.name ?? presetId}」，返回桌面 1-3 秒生效${data.settings.customIcon ? '（应用内头像仍优先展示相册图）' : ''}`
+            : data.settings.customIcon
+              ? `已选择「${meta?.name ?? presetId}」，重置相册头像后生效`
+              : `已切换网页与应用内图标为「${meta?.name ?? presetId}」（桌面图标替换仅限 Android APK）`,
+        )
+      }
+    } finally {
+      setSwitchingIcon(null)
+    }
+  }
+
+  const handlePinCustomShortcut = async () => {
+    const icon = data.settings.customIcon
+    if (!icon || pinningShortcut) return
+    setPinningShortcut(true)
+    try {
+      const pngUrl = icon.startsWith('data:image/png') ? icon : await renderIconTo512Png(icon)
+      const res = await pinCustomIconShortcut(pngUrl, '小成就')
+      notify(res.message)
+    } catch {
+      notify('创建自定义桌面快捷方式失败，请重试')
+    } finally {
+      setPinningShortcut(false)
     }
   }
 
@@ -896,52 +1002,112 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
                 </div>
               </div>
 
-              {/* 自定义头像 / 512px 图标 */}
-              <div className="p-4">
-                <div className="flex items-center gap-3.5">
-                  {data.settings.customIcon ? (
-                    <img
-                      src={data.settings.customIcon}
-                      alt="自定义图标"
-                      className="h-12 w-12 rounded-2xl object-cover shadow-sm"
-                    />
-                  ) : (
-                    <img
-                      src="./pwa-192x192.png"
-                      alt="默认图标"
-                      className="h-12 w-12 rounded-2xl object-cover shadow-sm"
-                    />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold text-[var(--text-primary)]">头像与 512px 图标</p>
-                    <p className="text-[11px] text-[var(--text-muted)]">裁切方形图标，支持导出 512×512 PNG</p>
+              {/* 桌面图标切换 + 相册自定义图快捷方式 */}
+              <div className="space-y-4 p-4">
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-sm font-semibold text-[var(--text-primary)]">桌面图标</p>
+                    <span className="text-[10px] font-medium text-[var(--text-subtle)]">
+                      {isNative ? '点击直接替换桌面图标' : '网页端联动标签页图标'}
+                    </span>
+                  </div>
+                  <div className="mt-2.5 grid grid-cols-4 gap-2">
+                    {APP_ICON_PRESETS.map((preset) => {
+                      const active = (data.settings.appIconPreset ?? 'default') === preset.id
+                      const busy = switchingIcon === preset.id
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          disabled={switchingIcon !== null}
+                          onClick={() => void handleSelectIconPreset(preset.id)}
+                          aria-label={`切换桌面图标为${preset.name}`}
+                          aria-pressed={active}
+                          className="relative flex flex-col items-center rounded-2xl py-1 transition active:scale-95 disabled:opacity-60"
+                        >
+                          <div className="relative">
+                            <img
+                              src={preset.preview}
+                              alt={preset.name}
+                              className={`h-13 w-13 rounded-[14px] object-cover shadow-sm transition ${
+                                active
+                                  ? 'ring-2 ring-[var(--accent-primary)] ring-offset-2 ring-offset-[var(--surface-card)]'
+                                  : 'opacity-90'
+                              }`}
+                            />
+                            {active && (
+                              <span className="absolute -right-1 -top-1 grid h-4.5 w-4.5 place-items-center rounded-full bg-[var(--accent-primary)] text-white shadow-xs">
+                                <CheckIcon size={10} />
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className={`mt-1.5 text-[11px] ${
+                              active ? 'font-semibold text-[var(--accent-primary)]' : 'text-[var(--text-muted)]'
+                            }`}
+                          >
+                            {busy ? '切换中' : preset.name}
+                          </span>
+                        </button>
+                      )
+                    })}
                   </div>
                 </div>
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <label className="ios-control flex min-h-[38px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-[var(--accent-primary)]!">
-                    <ImageIcon size={14} />
-                    <span>裁切上传</span>
-                    <input type="file" accept="image/*" className="hidden" onChange={(e) => onPick(e, 'icon')} />
-                  </label>
-                  {data.settings.customIcon && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => void exportIcon()}
-                        className="ios-control inline-flex min-h-[38px] items-center gap-1 rounded-xl px-3 text-xs font-semibold"
-                      >
-                        <DownloadIcon size={13} />
-                        <span>导出 PNG</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void setCustomIcon(null)}
-                        className="ios-control min-h-[38px] rounded-xl px-3 text-xs text-[var(--text-muted)]!"
-                      >
-                        重置
-                      </button>
-                    </>
+
+                <div className="border-t border-[var(--hairline)] pt-3.5">
+                  <div className="flex items-center gap-3.5">
+                    <img
+                      src={data.settings.customIcon || getPresetIconPreview(data.settings.appIconPreset ?? 'default')}
+                      alt="自定义头像"
+                      className="h-12 w-12 rounded-2xl object-cover shadow-sm"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-semibold text-[var(--text-primary)]">相册自定义图标与头像</p>
+                      <p className="text-[11px] text-[var(--text-muted)]">同步应用内头像、网页图标与 512×512 PNG</p>
+                    </div>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <label className="ios-control flex min-h-[38px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-[var(--accent-primary)]!">
+                      <ImageIcon size={14} />
+                      <span>裁切上传</span>
+                      <input type="file" accept="image/*" className="hidden" onChange={(e) => onPick(e, 'icon')} />
+                    </label>
+                    {data.settings.customIcon && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void exportIcon()}
+                          className="ios-control inline-flex min-h-[38px] items-center gap-1 rounded-xl px-3 text-xs font-semibold"
+                        >
+                          <DownloadIcon size={13} />
+                          <span>导出 PNG</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void setCustomIcon(null)}
+                          className="ios-control min-h-[38px] rounded-xl px-3 text-xs text-[var(--text-muted)]!"
+                        >
+                          重置
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  {data.settings.customIcon && isNative && (
+                    <button
+                      type="button"
+                      disabled={pinningShortcut}
+                      onClick={() => void handlePinCustomShortcut()}
+                      className="btn-primary mt-2.5 min-h-[40px]! w-full rounded-xl! text-xs! disabled:opacity-50"
+                    >
+                      <SparklesIcon size={14} />
+                      <span>{pinningShortcut ? '正在发起请求…' : '添加到桌面自定义图标快捷方式'}</span>
+                    </button>
                   )}
+                  <p className="mt-2 text-[10px] leading-relaxed text-[var(--text-subtle)]">
+                    {isNative
+                      ? '预设图标会直接替换桌面原图标；相册自定义图受安卓系统限制，上传后可一键添加到桌面作为独立自定义图标入口（部分系统如 ColorOS 需在应用权限中开启「创建桌面快捷方式」）。'
+                      : '网页端优先展示已上传的相册自定义图作为标签页图标与头像；重置后随预设图标联动（桌面图标替换与快捷方式仅限 Android APK）。'}
+                  </p>
                 </div>
               </div>
             </section>
@@ -1026,7 +1192,7 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
                     记录 {formatStorageBytes(storageUsage.recordsBytes)}
                   </span>
                   <span className="rounded-md bg-[var(--surface-control)] px-2 py-0.5">
-                    壁纸 {formatStorageBytes(storageUsage.wallpaperBytes)}
+                    壁纸（核心库）{formatStorageBytes(storageUsage.wallpaperBytes)}
                   </span>
                   <span className="rounded-md bg-[var(--surface-control)] px-2 py-0.5">
                     图标 {formatStorageBytes(storageUsage.iconBytes)}
@@ -1037,6 +1203,20 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
                     </span>
                   )}
                 </div>
+                {wallpaperMediaMeta && (
+                  <div className="mt-2 flex items-center justify-between rounded-xl bg-[var(--surface-control)] px-2.5 py-1.5 text-[10px] text-[var(--text-secondary)] tabular-nums">
+                    <span>
+                      高清壁纸库（IndexedDB）
+                      {wallpaperMediaMeta.width && wallpaperMediaMeta.height
+                        ? ` · ${wallpaperMediaMeta.width}×${wallpaperMediaMeta.height}`
+                        : ''}
+                      {wallpaperMediaMeta.original ? ' · 原图无损' : ''}
+                    </span>
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {formatStorageBytes(wallpaperMediaMeta.size)}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* 导出操作行 */}
@@ -1101,7 +1281,7 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
                         <span>回退到上一次导入前</span>
                       </span>
                       <span className="text-[10px] font-normal text-[var(--text-muted)] tabular-nums">
-                        {formatSnapshotTime(preImportSnapshotMeta.savedAt)} · {preImportSnapshotMeta.tasksCount} 任务 / {preImportSnapshotMeta.checkInsCount} 打卡
+                        {formatSnapshotTime(preImportSnapshotMeta.savedAt)} · {preImportSnapshotMeta.tasksCount} 任务 / {preImportSnapshotMeta.checkInsCount} 打卡 / {preImportSnapshotMeta.plansCount ?? 0} 计划 / {preImportSnapshotMeta.longGoalsCount ?? 0} 目标
                       </span>
                     </button>
                   ) : (
@@ -1273,7 +1453,10 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
         label="确认导入备份数据"
         open={pendingImport !== null}
         onClose={() => {
-          if (!importing) setPendingImport(null)
+          if (!importing) {
+            setPendingImport(null)
+            setPendingImportWallpaper(null)
+          }
         }}
         closeOnBackdrop={!importing}
       >
@@ -1287,13 +1470,13 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
               <div className="rounded-2xl border border-[var(--hairline)] bg-[var(--surface-subcard)] p-3 text-xs">
                 <p className="font-semibold text-[var(--text-primary)]">当前本机</p>
                 <p className="mt-1 text-[var(--text-muted)] tabular-nums">
-                  {data.tasks.length} 任务 · {data.checkIns.length} 打卡 · {data.diaries.length} 日记 · {data.moodLogs.length} 心情 · {data.notes.length} 便签
+                  {data.tasks.length} 任务 · {data.checkIns.length} 打卡 · {(data.plans ?? []).length} 计划 · {(data.longGoals ?? []).length} 目标 · {data.diaries.length} 日记 · {data.moodLogs.length} 心情 · {data.notes.length} 便签
                 </p>
               </div>
               <div className="rounded-2xl border border-orange-500/30 bg-orange-500/8 p-3 text-xs">
                 <p className="font-semibold text-[var(--accent-primary)]">待导入备份</p>
                 <p className="mt-1 text-[var(--text-primary)] tabular-nums">
-                  {pendingImport.tasks.length} 任务 · {pendingImport.checkIns.length} 打卡 · {pendingImport.diaries.length} 日记 · {pendingImport.moodLogs.length} 心情 · {pendingImport.notes.length} 便签
+                  {pendingImport.tasks.length} 任务 · {pendingImport.checkIns.length} 打卡 · {(pendingImport.plans ?? []).length} 计划 · {(pendingImport.longGoals ?? []).length} 目标 · {pendingImport.diaries.length} 日记 · {pendingImport.moodLogs.length} 心情 · {pendingImport.notes.length} 便签
                 </p>
               </div>
             </div>
@@ -1305,7 +1488,10 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
               <button
                 type="button"
                 disabled={importing}
-                onClick={() => setPendingImport(null)}
+                onClick={() => {
+                  setPendingImport(null)
+                  setPendingImportWallpaper(null)
+                }}
                 className="btn-secondary shrink-0 px-5"
               >
                 取消
@@ -1323,18 +1509,25 @@ function MePageInner({ onGoToday, resolvedDark = false }: { onGoToday?: () => vo
         )}
       </Modal>
 
-      {/* 无损裁切弹窗 */}
+      {/* 高清裁切弹窗（壁纸走 IndexedDB 无损/4K 高清 Blob，图标严格 512×512） */}
       <CropModal
         open={!!crop}
         src={crop?.src ?? null}
+        originalBlob={crop?.kind === 'wallpaper' ? (crop.file ?? null) : null}
+        allowOriginal={crop?.kind === 'wallpaper'}
         aspect={crop?.kind === 'icon' ? 1 : window.innerWidth / window.innerHeight}
-        title={crop?.kind === 'icon' ? '裁切 512px 图标' : '裁切自定义壁纸'}
+        title={crop?.kind === 'icon' ? '裁切 512px 图标' : '自定义高清壁纸'}
         outMime={crop?.kind === 'icon' ? 'image/png' : 'image/jpeg'}
-        quality={0.84}
-        maxOut={crop?.kind === 'icon' ? undefined : 1920}
+        quality={0.95}
+        maxOut={
+          crop?.kind === 'icon'
+            ? undefined
+            : Math.min(4096, Math.max(3200, Math.round(Math.max(window.innerWidth, window.innerHeight) * (window.devicePixelRatio || 2) * 1.25)))
+        }
         outSize={crop?.kind === 'icon' ? 512 : undefined}
-        onConfirm={onCropOk}
-        onCancel={() => setCrop(null)}
+        onConfirm={crop?.kind === 'icon' ? onCropOk : undefined}
+        onConfirmBlob={crop?.kind === 'wallpaper' ? onCropWallpaperBlob : undefined}
+        onCancel={closeCrop}
       />
     </div>
   )
